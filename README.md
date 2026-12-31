@@ -35,6 +35,7 @@
 │   └── rootfs/                       # 直接叠加进镜像的配置
 │       ├── etc/s6-overlay/s6-rc.d/{rpi-orchestrator,user}/
 │       └── data/pi/agent/{settings.json, models.json.example, agents/*.md}
+│       └── data/workspace/{tools.md, tsec_boot.md}  # 工具速查与 TSecBench 启动提示
 ├── dashboard/
 │   ├── server.py                     # 实时看板服务（只读容器内最新会话 jsonl，仅监听 127.0.0.1）
 │   └── index.html                    # 单页看板：推理过程 / 工具调用 / 目标与统计
