@@ -35,6 +35,9 @@
 │   └── rootfs/                       # 直接叠加进镜像的配置
 │       ├── etc/s6-overlay/s6-rc.d/{rpi-orchestrator,user}/
 │       └── data/pi/agent/{settings.json, models.json.example, agents/*.md}
+├── dashboard/
+│   ├── server.py                     # 实时看板服务（只读容器内最新会话 jsonl，仅监听 127.0.0.1）
+│   └── index.html                    # 单页看板：推理过程 / 工具调用 / 目标与统计
 ├── scripts/
 │   ├── acceptance.sh                 # 容器级验收（AC-6 / AC-7 + 镜像自检）
 │   └── testdata/fake-rpi.sh          # 离线验收用的哑 rpi
@@ -183,6 +186,22 @@ bash scripts/acceptance.sh            # AC-6 / AC-7 + 镜像自检（需 Docker�
 | `user-bundles.d/user/contents.d/` | s6-overlay v3 路径为 `/etc/s6-overlay/s6-rc.d/user/contents.d/` | 使用实际路径 |
 | 子代理 `--no-session`、`--exclude-tools subagent,plan,dispatch` | 实际还排除 `delegate_task, ask_user, goal*` | 保留上游更严格列表 |
 | `RPI_ORCHESTRATOR_GUIDE=1` 注入引导 | 上游仅在 `plan`+`dispatch` 均在工具清单时生效 | 保留；编排工具已由扩展注册 |
+
+## 实时看板（工作轨迹与推理过程）
+
+宿主机启动一个只读看板服务，通过 `docker exec` 增量读取容器内 `rpi` 会话 `*.jsonl`，浏览器打开 <http://127.0.0.1:8900> 即可实时观察：
+
+```bash
+python dashboard/server.py        # 或 make dashboard
+# 浏览器访问 http://127.0.0.1:8900
+```
+
+- **时间线**：用户指令 → 每个助手回合（`thinking` 推理过程、正文、模型与 token 用量）→ 每次工具调用（命令/参数、运行中动画、结果输出、耗时、成功/失败）。
+- **侧栏**：`goal` 目标状态（ACTIVE/PAUSED、轮次、tokens）、运行统计、token 分布、工具调用分布、工作区近期文件变动与运行中的子代理数。
+- 服务每 0.7s 轮询容器内最新的 `*.jsonl`，前端每 0.8s 以 `/api/state?after=<rev>` 增量拉取；切到新会话自动清空重置。
+- 参数：`--port`（默认 8900）、`--container`（`zerg-ctf`）、`--session-dir`（`/data/sessions`）、`--interval`（0.7）；也可用环境变量 `ZERG_DASHBOARD_PORT` / `ZERG_CONTAINER` / `ZERG_SESSION_DIR`。默认只绑定 `127.0.0.1`。
+- 子代理由 `dispatch`/`subagent` 以 `--no-session` 启动，其过程不落入主会话日志；期间看板显示「子代理运行中 ×N」并以 `/data/workspace` 下文件变动体现活性，`dispatch` 返回后结果整体出现在主时间线。
+- 调试参数：`?noauto=1` 关闭自动滚动。
 
 ## 安全说明（SDD §7）
 

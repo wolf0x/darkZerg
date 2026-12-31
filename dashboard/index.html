@@ -1,0 +1,856 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zerg Live · 工作轨迹</title>
+<style>
+  :root {
+    --bg: #0a0e14;
+    --bg2: #0e141c;
+    --panel: #111923;
+    --panel2: #162130;
+    --line: #1e2c3d;
+    --line2: #293c52;
+    --text: #dce6f0;
+    --muted: #7f91a6;
+    --dim: #5b6b7e;
+    --accent: #f5a524;
+    --green: #3fb950;
+    --green-bg: rgba(63,185,80,.12);
+    --red: #ff6b61;
+    --red-bg: rgba(255,107,97,.12);
+    --blue: #58a6ff;
+    --purple: #c297ff;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(1200px 500px at 15% -10%, #14202f 0%, var(--bg) 55%) fixed, var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--blue); }
+  code, pre { font-family: var(--mono); }
+
+  /* ---------- 顶栏 ---------- */
+  #topbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; gap: 18px;
+    padding: 12px 22px;
+    background: rgba(10,14,20,.86);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px; flex: none;
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 19px; color: #10151c;
+    background: linear-gradient(135deg, var(--accent), #ff7a2f);
+    box-shadow: 0 0 18px rgba(245,165,36,.35);
+    font-family: var(--mono);
+  }
+  .name { font-weight: 750; letter-spacing: .06em; font-size: 15px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .live-tag {
+    font-size: 10px; letter-spacing: .12em; font-weight: 700;
+    color: var(--green); background: var(--green-bg);
+    border: 1px solid rgba(63,185,80,.35);
+    padding: 1px 6px; border-radius: 999px;
+  }
+  .sub { font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 230px; }
+  .chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 0; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--line);
+    padding: 3px 9px; border-radius: 999px; white-space: nowrap;
+  }
+  .chip b { color: var(--text); font-weight: 600; font-family: var(--mono); font-size: 12px; }
+  .chip.amber b { color: var(--accent); }
+  .chip.green b { color: var(--green); }
+  .chip.red b { color: var(--red); }
+  .pulse { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.live { background: var(--green); box-shadow: 0 0 0 0 rgba(63,185,80,.55); animation: ping 1.6s ease-out infinite; }
+  .dot.idle { background: var(--accent); }
+  .dot.off { background: var(--red); }
+  @keyframes ping {
+    0% { box-shadow: 0 0 0 0 rgba(63,185,80,.55); }
+    70% { box-shadow: 0 0 0 7px rgba(63,185,80,0); }
+    100% { box-shadow: 0 0 0 0 rgba(63,185,80,0); }
+  }
+
+  #banner {
+    margin: 14px auto 0; max-width: 1280px; padding: 9px 16px;
+    border: 1px solid rgba(255,107,97,.4); background: var(--red-bg);
+    color: #ffb4ae; border-radius: 10px; font-size: 13px;
+  }
+  #banner.hidden { display: none; }
+
+  /* ---------- 布局 ---------- */
+  main {
+    max-width: 1280px; margin: 0 auto; padding: 20px 22px 90px;
+    display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 1060px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    #side { order: -1; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    #side .card:first-child { grid-column: 1 / -1; }
+  }
+
+  #feed { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .empty {
+    border: 1px dashed var(--line2); border-radius: 14px;
+    padding: 46px 20px; text-align: center; color: var(--dim);
+    background: var(--bg2);
+  }
+
+  /* ---------- 卡片 ---------- */
+  .card, .turn, .user-card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    box-shadow: 0 6px 20px rgba(0,0,0,.22);
+  }
+  #side { display: flex; flex-direction: column; gap: 12px; position: sticky; top: 78px; }
+  .card { padding: 13px 14px; }
+  .card h3 {
+    margin: 0 0 9px; font-size: 11px; font-weight: 700; letter-spacing: .1em;
+    color: var(--dim); text-transform: uppercase;
+  }
+  .goal-title { font-size: 13px; color: var(--text); margin-bottom: 9px; word-break: break-word; }
+  .goal-title.empty { color: var(--dim); }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid transparent; letter-spacing: .04em;
+  }
+  .st-active { color: var(--green); background: var(--green-bg); border-color: rgba(63,185,80,.35); }
+  .st-paused { color: var(--accent); background: rgba(245,165,36,.1); border-color: rgba(245,165,36,.35); }
+  .st-completed { color: var(--blue); background: rgba(88,166,255,.1); border-color: rgba(88,166,255,.35); }
+  .st-blocked, .st-error { color: var(--red); background: var(--red-bg); border-color: rgba(255,107,97,.35); }
+  .st-unknown { color: var(--muted); background: var(--panel2); border-color: var(--line); }
+
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 12px; }
+  .kv .k { color: var(--dim); }
+  .kv .v { color: var(--text); font-family: var(--mono); text-align: right; word-break: break-all; }
+  .kv .v.amber { color: var(--accent); }
+  .kv .v.red { color: var(--red); }
+  .kv .v.green { color: var(--green); }
+  .divider { height: 1px; background: var(--line); margin: 9px 0; }
+  .tok-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tok {
+    background: var(--bg2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 6px 8px;
+  }
+  .tok .tk { font-size: 10px; color: var(--dim); letter-spacing: .03em; }
+  .tok .tv { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); }
+  .tok.wide { grid-column: 1 / -1; }
+  .tok.accent .tv { color: var(--accent); }
+  .tok.purple .tv { color: var(--purple); }
+  .tok.green .tv { color: var(--green); }
+
+  .tbar { display: grid; grid-template-columns: 74px 1fr 34px; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px; }
+  .tbar .tn { color: var(--text); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tbar .tt { height: 6px; border-radius: 4px; background: var(--panel2); overflow: hidden; }
+  .tbar .tt i { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--accent), #ff7a2f); }
+  .tbar .tc { color: var(--muted); text-align: right; font-family: var(--mono); }
+  .act-row { display: flex; gap: 8px; align-items: baseline; font-family: var(--mono); font-size: 11.5px; padding: 2px 0; }
+  .act-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b7c7d8; }
+  .act-time { color: var(--dim); flex: none; }
+  .subpill {
+    display: inline-block; margin-left: 6px; font-size: 10px; font-weight: 600; letter-spacing: 0;
+    color: var(--accent); border: 1px solid rgba(245,165,36,.35); background: rgba(245,165,36,.08);
+    border-radius: 999px; padding: 0 7px; vertical-align: 1px;
+  }
+
+  /* ---------- 时间线 ---------- */
+  .user-card {
+    padding: 11px 15px 12px;
+    border-left: 3px solid var(--blue);
+    background: linear-gradient(180deg, #111c2a, var(--panel));
+  }
+  .user-card .ulabel { font-size: 11px; color: var(--blue); font-weight: 700; letter-spacing: .06em; margin-bottom: 4px; }
+  .user-card .ubody {
+    font-size: 13px; color: #c9d6e4; white-space: pre-wrap; word-break: break-word;
+    max-height: 240px; overflow: auto;
+  }
+  .turn { padding: 12px 15px 13px; }
+  .turn.thinking-now { border-color: rgba(245,165,36,.55); }
+  .theader {
+    display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+    margin-bottom: 8px; font-size: 12px; color: var(--dim);
+  }
+  .theader .seq {
+    font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent);
+    background: rgba(245,165,36,.1); border: 1px solid rgba(245,165,36,.3);
+    padding: 1px 7px; border-radius: 6px;
+  }
+  .theader .tname { color: var(--muted); }
+  .theader .mchip {
+    font-family: var(--mono); font-size: 11px; color: var(--purple);
+    background: rgba(194,151,255,.08); border: 1px solid rgba(194,151,255,.25);
+    padding: 1px 7px; border-radius: 999px;
+  }
+  .theader .um { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-left: auto; }
+  .theader .um b { color: var(--muted); font-weight: 600; }
+  .theader .durchip { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  .ttext { white-space: pre-wrap; word-break: break-word; margin: 6px 0 2px; color: #e7eef6; font-size: 14px; }
+  .ttext code, .think-body code {
+    background: rgba(127,145,166,.16); border-radius: 4px; padding: 0 4px;
+    font-size: .92em; color: #ffd28a;
+  }
+  .codeblock {
+    margin: 8px 0; padding: 9px 11px; background: var(--bg2); border: 1px solid var(--line);
+    border-radius: 8px; overflow: auto; max-height: 320px; font-size: 12px; line-height: 1.5; color: #cfe0ef;
+  }
+  .codeblock code { background: none; padding: 0; color: inherit; }
+
+  details.think {
+    margin: 4px 0 9px; border: 1px dashed var(--line2); border-radius: 9px;
+    background: rgba(194,151,255,.035);
+  }
+  details.think > summary {
+    cursor: pointer; list-style: none; user-select: none;
+    padding: 6px 11px; font-size: 12px; color: #b9a3dd;
+    display: flex; align-items: center; gap: 7px;
+  }
+  details.think > summary::-webkit-details-marker { display: none; }
+  details.think > summary .arrow { display: inline-block; transition: transform .15s ease; font-size: 10px; color: var(--dim); }
+  details.think[open] > summary .arrow { transform: rotate(90deg); }
+  details.think > summary .len { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .think-body {
+    padding: 2px 12px 10px 12px; white-space: pre-wrap; word-break: break-word;
+    color: #aeb9c9; font-size: 13px; line-height: 1.6;
+    max-height: 420px; overflow: auto;
+    border-top: 1px dashed var(--line);
+  }
+
+  /* ---------- 工具块 ---------- */
+  .tool {
+    margin: 9px 0 0; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--bg2); overflow: hidden;
+  }
+  .tool[data-status="running"] { border-color: rgba(245,165,36,.45); }
+  .tool[data-status="error"] { border-color: rgba(255,107,97,.42); }
+  .trow {
+    display: flex; align-items: center; gap: 9px;
+    padding: 7px 11px; cursor: default; min-width: 0;
+  }
+  .tstate { width: 16px; height: 16px; flex: none; display: grid; place-items: center; }
+  .spin {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid rgba(245,165,36,.25); border-top-color: var(--accent);
+    animation: rot .8s linear infinite;
+  }
+  @keyframes rot { to { transform: rotate(360deg); } }
+  .ok-ico { color: var(--green); font-size: 12px; font-weight: 700; }
+  .err-ico { color: var(--red); font-size: 12px; font-weight: 700; }
+  .tname {
+    font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--accent);
+    flex: none;
+  }
+  .tsum {
+    font-family: var(--mono); font-size: 12px; color: #b7c7d8;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;
+  }
+  .tdur { font-family: var(--mono); font-size: 11px; color: var(--dim); flex: none; }
+  .tcontent { border-top: 1px solid var(--line); padding: 8px 11px 9px; }
+  .tcontent pre {
+    margin: 0; white-space: pre-wrap; word-break: break-word;
+    font-size: 12px; line-height: 1.55;
+  }
+  pre.tcmd { color: #ffd28a; }
+  pre.targs { color: #9fb2c6; }
+  .tlabel { font-size: 10px; letter-spacing: .08em; color: var(--dim); font-weight: 700; margin: 0 0 4px; text-transform: uppercase; }
+  .tres-wrap { position: relative; }
+  .tres-wrap pre.tres {
+    color: #c6d5e3; max-height: 250px; overflow: hidden;
+  }
+  .tres-wrap.open pre.tres { max-height: none; }
+  .tres-wrap:not(.open) pre.tres::after { content: ""; }
+  .tres-fade {
+    display: none; position: absolute; left: 0; right: 0; bottom: 0; height: 46px;
+    background: linear-gradient(180deg, transparent, var(--bg2));
+    pointer-events: none;
+  }
+  .tres-wrap.collapsible:not(.open) .tres-fade { display: block; }
+  .more-btn {
+    display: none; margin-top: 6px;
+    font: inherit; font-size: 11px; color: var(--blue);
+    background: rgba(88,166,255,.08); border: 1px solid rgba(88,166,255,.28);
+    border-radius: 7px; padding: 3px 10px; cursor: pointer;
+  }
+  .tres-wrap.collapsible .more-btn { display: inline-block; }
+  .more-btn:hover { background: rgba(88,166,255,.16); }
+  .tres-wrap.error pre.tres { color: #ffb4ae; }
+  .targs-details > summary {
+    cursor: pointer; font-size: 11px; color: var(--blue); margin-top: 6px; user-select: none;
+  }
+  .targs-details pre { margin-top: 6px; max-height: 260px; overflow: auto; color: #9fb2c6; }
+  .tresult-empty { font-size: 12px; color: var(--dim); font-style: italic; }
+
+  /* ---------- 浮动按钮 ---------- */
+  #jumpBtn {
+    position: fixed; right: 26px; bottom: 24px; z-index: 40;
+    padding: 9px 16px; border-radius: 999px;
+    background: var(--accent); color: #161006; border: none;
+    font-weight: 700; font-size: 13px; cursor: pointer;
+    box-shadow: 0 8px 24px rgba(245,165,36,.4);
+    opacity: 0; transform: translateY(10px); pointer-events: none;
+    transition: opacity .18s ease, transform .18s ease;
+  }
+  #jumpBtn.show { opacity: 1; transform: none; pointer-events: auto; }
+
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
+  ::-webkit-scrollbar-thumb { background: #243447; border-radius: 6px; }
+  ::-webkit-scrollbar-thumb:hover { background: #31485f; }
+  ::-webkit-scrollbar-track { background: transparent; }
+</style>
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand">
+    <div class="logo">Z</div>
+    <div>
+      <div class="name">ZERG <span class="live-tag">LIVE</span></div>
+      <div class="sub" id="subtitle">rpi 会话实时工作轨迹</div>
+    </div>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="pulse"><span id="pulseDot" class="dot"></span><span id="pulseText">连接中…</span></div>
+</header>
+
+<div id="banner" class="hidden"></div>
+
+<main>
+  <section id="feed">
+    <div id="empty" class="empty">等待会话事件…</div>
+  </section>
+  <aside id="side">
+    <div class="card" id="goalCard">
+      <h3>目标 Goal</h3>
+      <div class="goal-title empty" id="goalTitle">尚未创建目标</div>
+      <div id="goalBody"></div>
+    </div>
+    <div class="card" id="statsCard">
+      <h3>运行统计</h3>
+      <div class="kv" id="statKv"></div>
+      <div class="divider"></div>
+      <h3>Token 用量</h3>
+      <div class="tok-grid" id="tokGrid"></div>
+    </div>
+    <div class="card" id="toolsCard">
+      <h3>工具调用分布</h3>
+      <div id="toolBars" class="tresult-empty">暂无调用</div>
+    </div>
+    <div class="card" id="actCard">
+      <h3>工作区动态 <span id="subCount" class="subpill" style="display:none"></span></h3>
+      <div id="actList" class="tresult-empty">暂无近期文件变动</div>
+    </div>
+  </aside>
+</main>
+
+<button id="jumpBtn">↓ 回到底部</button>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------- 状态 ----------
+  var state = {
+    rev: 0,
+    items: new Map(),      // id -> item
+    els: new Map(),        // id -> DOM 节点
+    stats: null,
+    goal: null,
+    activity: null,
+    header: null,
+    file: null,
+    error: null,
+    now: Date.now(),
+    openState: new Map(),  // "itemId::dk" -> bool
+    expanded: new Set(),   // 展开全部结果的 tool cid
+    online: true,
+    connected: false
+  };
+
+  var feed = document.getElementById("feed");
+  var empty = document.getElementById("empty");
+  var banner = document.getElementById("banner");
+  var jumpBtn = document.getElementById("jumpBtn");
+  var noAuto = location.search.indexOf("noauto") >= 0;  // ?noauto=1 关闭自动滚动（便于截图/调试）
+  var onceBottom = location.search.indexOf("bottom=1") >= 0;  // 仅首次加载后跳到底部（截图用）
+  var follow = !noAuto;
+
+  // ---------- 工具函数 ----------
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function md(text) {
+    var s = esc(text || "");
+    var codes = [];
+    s = s.replace(/```[^\n]*\n([\s\S]*?)```/g, function (m, code) {
+      codes.push(code);
+      return "\u0000" + (codes.length - 1) + "\u0000";
+    });
+    s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+    s = s.replace(/\u0000(\d+)\u0000/g, function (m, i) {
+      return '<pre class="codeblock"><code>' + codes[+i] + "</code></pre>";
+    });
+    return s;
+  }
+  function fmtNum(n) {
+    if (n == null || isNaN(n)) return "0";
+    n = Number(n);
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+    if (n >= 10000) return (n / 1000).toFixed(1) + "k";
+    return n.toLocaleString("en-US");
+  }
+  function fmtDur(ms) {
+    if (ms == null || ms < 0) return "";
+    if (ms < 1000) return Math.round(ms) + "ms";
+    if (ms < 60000) return (ms / 1000).toFixed(1) + "s";
+    var m = Math.floor(ms / 60000), s = Math.round((ms % 60000) / 1000);
+    if (m < 60) return m + "m" + String(s).padStart(2, "0") + "s";
+    return Math.floor(m / 60) + "h" + String(m % 60).padStart(2, "0") + "m";
+  }
+  function fmtClock(ms) {
+    if (!ms) return "--:--:--";
+    var d = new Date(ms);
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map(function (x) { return String(x).padStart(2, "0"); }).join(":");
+  }
+  function el(tag, cls, html) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (html != null) e.innerHTML = html;
+    return e;
+  }
+
+  // ---------- 工具参数摘要 ----------
+  function toolSummary(t) {
+    var a = t.args;
+    if (a == null) return "";
+    if (typeof a === "string") return a.split("\n")[0].slice(0, 200);
+    if (typeof a !== "object") return String(a);
+    if (typeof a.command === "string") return a.command.split("\n")[0].slice(0, 200);
+    if (typeof a.path === "string") {
+      var extra = "";
+      if (a.offset != null || a.limit != null) extra = " (offset=" + (a.offset || 0) + ", limit=" + (a.limit == null ? "∞" : a.limit) + ")";
+      return a.path + extra;
+    }
+    if (typeof a.title === "string") return a.title;
+    if (typeof a.action === "string") {
+      var s = a.action;
+      if (Array.isArray(a.nodes)) s += " · " + a.nodes.length + " 个节点";
+      if (Array.isArray(a.reset)) s += " · reset " + a.reset.length;
+      if (a.maxParallel != null) s += " · maxParallel " + a.maxParallel;
+      if (a.acknowledgeStall) s += " · acknowledgeStall";
+      return s;
+    }
+    if (typeof a.task === "string") return a.task.split("\n")[0].slice(0, 180);
+    try {
+      var j = JSON.stringify(a);
+      return j.length > 180 ? j.slice(0, 180) + "…" : j;
+    } catch (e) { return ""; }
+  }
+
+  // ---------- 渲染：工具 ----------
+  function renderTool(t, itemId) {
+    var node = el("div", "tool");
+    node.dataset.status = t.status || "ok";
+    node.dataset.cid = t.cid || "";
+
+    var row = el("div", "trow");
+    var st = el("span", "tstate");
+    if (t.status === "running") st.innerHTML = '<span class="spin"></span>';
+    else if (t.status === "error") st.innerHTML = '<span class="err-ico">✗</span>';
+    else st.innerHTML = '<span class="ok-ico">✓</span>';
+    row.appendChild(st);
+    row.appendChild(el("span", "tname", esc(t.name)));
+    var sum = toolSummary(t);
+    var sumEl = el("span", "tsum", esc(sum));
+    if (sum) sumEl.title = sum;
+    row.appendChild(sumEl);
+    var durTxt = t.durationMs != null ? fmtDur(t.durationMs) : "";
+    if (t.status === "running") durTxt = "运行中…";
+    row.appendChild(el("span", "tdur", durTxt));
+    node.appendChild(row);
+
+    // 参数与结果区
+    var hasCmd = t.args && typeof t.args === "object" && typeof t.args.command === "string";
+    var hasResult = t.result != null;
+    var argsJson = "";
+    if (t.args != null && !hasCmd) {
+      try { argsJson = JSON.stringify(t.args, null, 2); } catch (e) { argsJson = String(t.args); }
+    }
+    if (hasCmd || hasResult || argsJson) {
+      var body = el("div", "tcontent");
+
+      if (hasCmd) {
+        body.appendChild(el("div", "tlabel", "命令"));
+        var cmdText = t.args.command;
+        var cmdPre = el("pre", "tcmd", esc(cmdText.length > 3000 ? cmdText.slice(0, 3000) + "\n… (已截断)" : cmdText));
+        cmdPre.style.maxHeight = "170px"; cmdPre.style.overflow = "auto";
+        body.appendChild(cmdPre);
+      } else if (argsJson) {
+        var dk = "args";
+        var det = el("details", "targs-details");
+        det.dataset.dk = dk;
+        var key = itemId + "::" + dk;
+        if (state.openState.has(key)) det.open = state.openState.get(key);
+        det.innerHTML = "<summary>参数</summary><pre>" + esc(argsJson.slice(0, 6000)) + "</pre>";
+        det.addEventListener("toggle", function () {
+          state.openState.set(key, det.open);
+        });
+        body.appendChild(det);
+      }
+
+      if (hasResult) {
+        body.appendChild(el("div", "tlabel", "结果" + (t.truncated ? "（超长已截断）" : "")));
+        var wrap = el("div", "tres-wrap" + (t.isError ? " error" : ""));
+        var pre = el("pre", "tres", esc(t.result));
+        wrap.appendChild(pre);
+        wrap.appendChild(el("div", "tres-fade"));
+        var lineCount = t.result.split("\n").length;
+        var collapsible = t.result.length > 1400 || lineCount > 16;
+        if (state.expanded.has(t.cid)) wrap.classList.add("open");
+        if (collapsible) {
+          wrap.classList.add("collapsible");
+          var btn = el("button", "more-btn", wrap.classList.contains("open") ? "收起" : "展开全部（" + fmtNum(t.result.length) + " 字符 / " + lineCount + " 行）");
+          btn.type = "button";
+          btn.addEventListener("click", function () {
+            if (state.expanded.has(t.cid)) state.expanded.delete(t.cid); else state.expanded.add(t.cid);
+            wrap.classList.toggle("open");
+            btn.textContent = wrap.classList.contains("open") ? "收起" : "展开全部（" + fmtNum(t.result.length) + " 字符 / " + lineCount + " 行）";
+            if (!wrap.classList.contains("open") && follow) scrollBottom();
+          });
+          wrap.appendChild(btn);
+        }
+        body.appendChild(wrap);
+      }
+      node.appendChild(body);
+    }
+    return node;
+  }
+
+  // ---------- 渲染：时间线项 ----------
+  function renderUser(item) {
+    var card = el("article", "user-card");
+    card.dataset.id = item.id;
+    card.appendChild(el("div", "ulabel", "用户指令 · " + fmtClock(item.ts)));
+    card.appendChild(el("div", "ubody", esc(item.text)));
+    return card;
+  }
+
+  function renderAssistant(item, oldNode) {
+    // 收集旧的展开状态
+    if (oldNode) oldNode.querySelectorAll("[data-dk]").forEach(function (d) {
+      state.openState.set(item.id + "::" + d.dataset.dk, d.open);
+    });
+
+    var tools = item.tools || [];
+    var running = tools.some(function (t) { return t.status === "running"; });
+    var card = el("article", "turn" + (running ? " thinking-now" : ""));
+    card.dataset.id = item.id;
+
+    // 头部
+    var head = el("div", "theader");
+    if (item.seq != null) head.appendChild(el("span", "seq", "#" + item.seq));
+    head.appendChild(el("span", "tname", fmtClock(item.ts)));
+    if (item.model) head.appendChild(el("span", "mchip", esc(item.model)));
+    if (running) head.appendChild(el("span", "mchip", "执行中…"));
+    var u = item.usage || {};
+    var uTxt = "in <b>" + fmtNum(u.input || 0) + "</b> · out <b>" + fmtNum(u.output || 0) + "</b>";
+    if (u.reasoning) uTxt += " · 思考 <b>" + fmtNum(u.reasoning) + "</b>";
+    if (u.cacheRead) uTxt += " · 缓存 <b>" + fmtNum(u.cacheRead) + "</b>";
+    head.appendChild(el("span", "um", uTxt));
+    // 回合耗时：从本条开始到最后一个工具返回（若仍在运行则显示至今）
+    if (tools.length) {
+      var lastEnd = null;
+      tools.forEach(function (t) { if (t.resultTs && (lastEnd == null || t.resultTs > lastEnd)) lastEnd = t.resultTs; });
+      var dur = running || lastEnd == null ? Math.max(0, state.now - item.ts) : Math.max(0, lastEnd - item.ts);
+      head.appendChild(el("span", "durchip", "⏱ " + fmtDur(dur)));
+    }
+    card.appendChild(head);
+
+    // 推理过程
+    (item.thinking || []).forEach(function (th, i) {
+      var dk = "think" + i;
+      var key = item.id + "::" + dk;
+      var det = el("details", "think");
+      det.dataset.dk = dk;
+      var open = state.openState.has(key) ? state.openState.get(key) : th.length < 1200;
+      det.open = open;
+      det.innerHTML =
+        '<summary><span class="arrow">▶</span>💭 推理过程<span class="len">' + fmtNum(th.length) + " 字</span></summary>" +
+        '<div class="think-body">' + md(th) + "</div>";
+      det.addEventListener("toggle", function () {
+        state.openState.set(key, det.open);
+      });
+      card.appendChild(det);
+    });
+
+    // 正文
+    (item.texts || []).forEach(function (tx) {
+      card.appendChild(el("div", "ttext", md(tx)));
+    });
+
+    // 工具
+    tools.forEach(function (t) {
+      card.appendChild(renderTool(t, item.id));
+    });
+    return card;
+  }
+
+  function renderItem(item, oldNode) {
+    if (item.kind === "user") return renderUser(item);
+    return renderAssistant(item, oldNode);
+  }
+
+  // ---------- 侧栏 ----------
+  function statusClass(s) {
+    if (s === "active") return "st-active";
+    if (s === "paused") return "st-paused";
+    if (s === "completed") return "st-completed";
+    if (s === "blocked" || s === "error" || s === "failed") return "st-blocked";
+    return "st-unknown";
+  }
+  function statusLabel(s) {
+    return ({ active: "运行中 ACTIVE", paused: "已暂停 PAUSED", completed: "已完成 COMPLETED", blocked: "受阻 BLOCKED" })[s] || (s || "未知").toUpperCase();
+  }
+
+  function renderSidebar() {
+    var g = state.goal;
+    if (state.stats && state.activity) state.stats.activitySub = state.activity.subagents || 0;
+    var gt = document.getElementById("goalTitle");
+    var gb = document.getElementById("goalBody");
+    if (g) {
+      gt.textContent = g.title || "(无标题)";
+      gt.classList.remove("empty");
+      var rows = "";
+      rows += '<div style="margin-bottom:9px"><span class="status-pill ' + statusClass(g.status) + '">' + esc(statusLabel(g.status)) + "</span></div>";
+      rows += '<div class="kv">';
+      if (g.turnsUsed != null) rows += '<span class="k">轮次</span><span class="v">' + fmtNum(g.turnsUsed) + (g.maxTurns ? " / " + fmtNum(g.maxTurns) : "") + "</span>";
+      if (g.iteration != null) rows += '<span class="k">迭代</span><span class="v">' + fmtNum(g.iteration) + "</span>";
+      if (g.tokensUsed != null) rows += '<span class="k">Tokens</span><span class="v amber">' + fmtNum(g.tokensUsed) + (g.tokenBudget ? " / " + fmtNum(g.tokenBudget) : "") + "</span>";
+      if (g.automaticTurns != null) rows += '<span class="k">自动续跑</span><span class="v">' + fmtNum(g.automaticTurns) + "</span>";
+      if (g.noProgressCount != null) rows += '<span class="k">无进展计数</span><span class="v' + (g.noProgressCount > 0 ? " red" : "") + '">' + fmtNum(g.noProgressCount) + "</span>";
+      if (g.startedAt) rows += '<span class="k">已运行</span><span class="v">' + fmtDur(Math.max(0, state.now - g.startedAt)) + "</span>";
+      if (g.safetyPauseCause) rows += '<span class="k">暂停原因</span><span class="v red">' + esc(g.safetyPauseCause) + "</span>";
+      rows += "</div>";
+      gb.innerHTML = rows;
+    } else {
+      gt.textContent = "尚未创建目标";
+      gt.classList.add("empty");
+      gb.innerHTML = "";
+    }
+
+    var s = state.stats;
+    var kv = document.getElementById("statKv");
+    var tok = document.getElementById("tokGrid");
+    if (s) {
+      var elapsed = s.startedAt ? Math.max(0, state.now - s.startedAt) : 0;
+      var idle = s.lastTs ? Math.max(0, state.now - s.lastTs) : null;
+      kv.innerHTML =
+        '<span class="k">会话</span><span class="v">' + esc((state.header && state.header.id) || "-") + "</span>" +
+        '<span class="k">工作目录</span><span class="v">' + esc((state.header && state.header.cwd) || "-") + "</span>" +
+        '<span class="k">运行时长</span><span class="v">' + fmtDur(elapsed) + "</span>" +
+        '<span class="k">助手回合</span><span class="v">' + fmtNum(s.turns) + "</span>" +
+        '<span class="k">工具调用</span><span class="v">' + fmtNum(s.toolCalls) + " / 完成 " + fmtNum(s.toolsDone) + "</span>" +
+        '<span class="k">工具错误</span><span class="v' + (s.toolErrors ? " red" : "") + '">' + fmtNum(s.toolErrors) + "</span>" +
+        '<span class="k">最近活动</span><span class="v">' + (idle == null ? "-" : fmtDur(idle) + " 前") + "</span>" +
+        '<span class="k">子代理</span><span class="v' + ((s.activitySub || 0) > 0 ? " amber" : "") + '">' + (s.activitySub || 0) + "</span>";
+      var t = s.tokens || {};
+      tok.innerHTML =
+        '<div class="tok accent"><div class="tk">输入 input</div><div class="tv">' + fmtNum(t.input) + "</div></div>" +
+        '<div class="tok green"><div class="tk">输出 output</div><div class="tv">' + fmtNum(t.output) + "</div></div>" +
+        '<div class="tok purple"><div class="tk">推理 reasoning</div><div class="tv">' + fmtNum(t.reasoning) + "</div></div>" +
+        '<div class="tok"><div class="tk">缓存读 cacheRead</div><div class="tv">' + fmtNum(t.cacheRead) + "</div></div>" +
+        '<div class="tok wide"><div class="tk">累计 totalTokens</div><div class="tv">' + fmtNum(t.total) + "</div></div>";
+
+      // 工具分布
+      var counts = s.toolCounts || {};
+      var entries = Object.keys(counts).map(function (k) { return [k, counts[k]]; }).sort(function (a, b) { return b[1] - a[1]; });
+      var bars = document.getElementById("toolBars");
+      if (!entries.length) {
+        bars.innerHTML = '<div class="tresult-empty">暂无调用</div>';
+      } else {
+        var max = entries[0][1];
+        bars.innerHTML = entries.map(function (e) {
+          var pct = Math.max(4, Math.round(e[1] / max * 100));
+          return '<div class="tbar"><span class="tn" title="' + esc(e[0]) + '">' + esc(e[0]) + '</span><span class="tt"><i style="width:' + pct + '%"></i></span><span class="tc">' + fmtNum(e[1]) + "</span></div>";
+        }).join("");
+      }
+    }
+
+    // 工作区动态
+    var act = state.activity || { files: [], subagents: 0 };
+    var actList = document.getElementById("actList");
+    var subEl = document.getElementById("subCount");
+    if (act.subagents > 0) { subEl.textContent = "子代理 ×" + act.subagents; subEl.style.display = "inline-block"; }
+    else { subEl.style.display = "none"; }
+    if (act.files && act.files.length) {
+      actList.innerHTML = act.files.map(function (f) {
+        var rel = f.path.replace(/^\/data\/workspace\//, "");
+        var age = Math.max(0, state.now - f.ts);
+        return '<div class="act-row"><span class="act-path" title="' + esc(f.path) + '">' + esc(rel) + '</span><span class="act-time">' + fmtDur(age) + "前</span></div>";
+      }).join("");
+      actList.classList.remove("tresult-empty");
+    } else {
+      actList.innerHTML = "暂无近期文件变动";
+      actList.classList.add("tresult-empty");
+    }
+
+    // 顶栏 chips + 脉冲
+    var chips = document.getElementById("chips");
+    var html = "";
+    if (s) {
+      if (s.model) html += '<span class="chip">模型 <b>' + esc(s.model) + "</b></span>";
+      if (s.startedAt) html += '<span class="chip">已运行 <b>' + fmtDur(Math.max(0, state.now - s.startedAt)) + "</b></span>";
+      html += '<span class="chip">回合 <b>' + fmtNum(s.turns) + "</b></span>";
+      html += '<span class="chip">工具 <b>' + fmtNum(s.toolCalls) + "</b></span>";
+      if (s.toolErrors) html += '<span class="chip red">错误 <b>' + fmtNum(s.toolErrors) + "</b></span>";
+      html += '<span class="chip amber">Tokens <b>' + fmtNum((s.tokens || {}).total) + "</b></span>";
+      var subN = (state.activity && state.activity.subagents) || 0;
+      if (subN > 0) html += '<span class="chip">子代理 <b>' + subN + "</b></span>";
+    }
+    chips.innerHTML = html;
+
+    var dot = document.getElementById("pulseDot");
+    var ptext = document.getElementById("pulseText");
+    if (!state.online) {
+      dot.className = "dot off"; ptext.textContent = "看板服务连接中断";
+    } else if (state.error) {
+      dot.className = "dot off"; ptext.textContent = "采集异常";
+    } else if (s && s.lastTs) {
+      var idle2 = state.now - s.lastTs;
+      var subN = (state.activity && state.activity.subagents) || 0;
+      var busy = subN > 0 || idle2 < 12000;
+      dot.className = "dot " + (busy ? "live" : "idle");
+      if (subN > 0) {
+        ptext.textContent = "子代理运行中 ×" + subN + " · 主会话等待中";
+      } else {
+        ptext.textContent = (busy ? "活动中" : "空闲") + " · 最近事件 " + fmtDur(idle2) + " 前";
+      }
+    } else {
+      dot.className = "dot"; ptext.textContent = "等待事件…";
+    }
+
+    // 子标题 & 横幅
+    document.getElementById("subtitle").textContent = state.file ? state.file.split("/").pop() : "rpi 会话实时工作轨迹";
+    var msg = "";
+    if (!state.online) msg = "无法连接本地看板服务（127.0.0.1:8900），正在重试…";
+    else if (state.error) msg = "采集提示：" + state.error;
+    if (msg) { banner.textContent = msg; banner.classList.remove("hidden"); }
+    else banner.classList.add("hidden");
+  }
+
+  // ---------- 自动滚动 ----------
+  function nearBottom() {
+    return window.innerHeight + window.scrollY >= document.body.scrollHeight - 180;
+  }
+  function scrollBottom() {
+    window.scrollTo({ top: document.body.scrollHeight, behavior: "auto" });
+  }
+  window.addEventListener("scroll", function () {
+    follow = nearBottom();
+    jumpBtn.classList.toggle("show", !follow);
+  }, { passive: true });
+  jumpBtn.addEventListener("click", function () {
+    follow = true;
+    scrollBottom();
+    jumpBtn.classList.remove("show");
+  });
+
+  // ---------- 轮询 ----------
+  function applyState(data) {
+    state.header = data.header || state.header;
+    state.goal = data.goal || state.goal;
+    state.stats = data.stats || state.stats;
+    state.activity = data.activity || state.activity;
+    state.file = data.file || state.file;
+    state.error = data.error || null;
+
+    if (data.reset || data.rev < state.rev) {
+      state.items.clear();
+      state.els.clear();
+      state.openState.clear();
+      state.expanded.clear();
+      feed.querySelectorAll(".turn, .user-card").forEach(function (n) { n.remove(); });
+      empty.style.display = "";
+      state.rev = 0;
+    }
+
+    var items = data.items || [];
+    var added = false;
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      state.items.set(item.id, item);
+      var old = state.els.get(item.id) || null;
+      var node = renderItem(item, old);
+      if (old && old.parentNode === feed) {
+        feed.replaceChild(node, old);
+      } else {
+        feed.appendChild(node);
+        added = true;
+      }
+      state.els.set(item.id, node);
+    }
+    if (state.items.size > 0) empty.style.display = "none";
+    state.rev = Math.max(state.rev, data.rev || 0);
+
+    // 后台标签页时 DOM 变更不会触发 scroll 事件，这里显式维持跟随
+    if (added && follow && !noAuto) scrollBottom();
+    if (added && onceBottom) setTimeout(scrollBottom, 60);
+    renderSidebar();
+  }
+
+  var polling = false;
+  function poll() {
+    if (polling) return;
+    polling = true;
+    fetch("/api/state?after=" + state.rev, { cache: "no-store" })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        state.online = true;
+        state.connected = true;
+        state.now = data.now || Date.now();
+        applyState(data);
+      })
+      .catch(function () {
+        state.online = false;
+        renderSidebar();
+      })
+      .finally(function () {
+        polling = false;
+        setTimeout(poll, 800);
+      });
+  }
+
+  // 每秒刷新相对时间（不请求网络）
+  setInterval(function () {
+    state.now = Date.now();
+    renderSidebar();
+  }, 1000);
+
+  poll();
+})();
+</script>
+</body>
+</html>
