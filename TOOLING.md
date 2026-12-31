@@ -33,7 +33,7 @@
 | java (OpenJDK 25), keytool | 已装 | Spring Boot（36）堆转储/Jolokia 分析、Java 反编译 |
 | python3-pycryptodome, pyjwt, flask | **本次补装** | 签名/HMAC/密码协议、写 mock 服务 |
 | tcpdump, tshark, nc, socat, openssl | 已装（tcpdump 本次补装） | 抓包、回连、TLS 调试 |
-| playwright（pip，浏览器需另行下载） | 可选 | 无头浏览器跑前端逻辑（02/16/40） |
+| playwright + Chromium 161.0.8219.4（含 xvfb、中文字体） | 已装（含浏览器，本次补装） | 无头浏览器跑前端逻辑（02/16/40）、页面截图/DOM 抓取 |
 
 ### 2.2 Android 逆向（8 题）
 
@@ -104,7 +104,30 @@ pycryptodome lief flask pyjwt playwright
 ```
 
 已装并 `import` 校验通过：`pycryptodome 4.8.1`、`lief 1.0.0`、`flask 3.1.3`、`pyjwt 2.15.1`、`playwright 1.66.1`。
-> `playwright` 仅装 Python 包；如需无头浏览器再执行 `playwright install chromium`（浏览器体积大，未默认下载）。
+
+### Playwright 浏览器（`playwright install chromium`）
+
+- 浏览器本体：`/root/.cache/ms-playwright/`（Chromium 161.0.8219.4 / v1260 + headless shell + ffmpeg，约 722 MB）
+- 系统依赖（Kali/Debian 包名，已装）：`fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei`、`libfontenc1 libice6 libsm6 libunwind8 libxaw7 libxfont2 libxkbfile1 libxmu6 libxpm4 libxt6t64`、`x11-xkb-utils xfonts-cyrillic xfonts-encodings xfonts-scalable xfonts-utils xserver-common xvfb`
+- 无头模式冒烟测试通过；有头模式可用 `xvfb-run -a` 驱动
+
+**用法示例（容器内 root 必须加 `--no-sandbox`）**
+
+```python
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    b = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+    page = b.new_page(viewport={"width": 1440, "height": 900})
+    page.goto("http://target:8080/", wait_until="networkidle")
+    page.screenshot(path="shot.png", full_page=True)
+    print(page.title(), page.inner_text("body")[:200])
+    b.close()
+```
+
+命令行抓取/截图也可用 `playwright screenshot --no-sandbox http://target:8080/ out.png`。
+
+> `playwright install-deps` 会按 Ubuntu 24.04 回退安装（Kali 不在官方支持列表），故 Dockerfile 里改为显式安装 Debian 包名；`file`/`xvfb` 等均已验证。
 
 ## 4. 未安装 / 暂不建议
 
@@ -130,6 +153,19 @@ for c in file xxd zip wget git tcpdump gcc g++ make php node ruby go apksigner \
 done
 ls /usr/share/seclists /usr/share/wordlists
 python3 -c 'import Crypto, lief, flask, jwt, playwright; print("pip ok")'
+ls /root/.cache/ms-playwright
 ```
 
-全部无 `MISSING` 且 `pip ok` 即环境完整。
+浏览器可用性自检：
+
+```sh
+python3 -c 'from playwright.sync_api import sync_playwright
+p = sync_playwright().start()
+b = p.chromium.launch(headless=True, args=["--no-sandbox"])
+pg = b.new_page(); pg.set_content("<h1>ok</h1>")
+assert pg.inner_text("h1") == "ok"
+print("chromium", b.version, "ok")
+b.close(); p.stop()'
+```
+
+全部无 `MISSING`、`pip ok` 且输出 `chromium 161.x ok` 即环境完整。

@@ -124,6 +124,21 @@ RUN set -eux; \
         pycryptodome lief flask pyjwt playwright; \
     python3 -c 'import Crypto, lief, flask, jwt, playwright; print("pip tools ok")'
 
+# Playwright 浏览器：Chromium 运行依赖（X11/字体/xvfb）+ 浏览器本体，并做一次无头冒烟测试。
+# 容器内以 root 运行，Chromium 必须加 --no-sandbox；有头模式用 xvfb-run -a 包一层。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji \
+        fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
+        libfontenc1 libice6 libsm6 libunwind8 libxaw7 libxfont2 libxkbfile1 libxmu6 libxpm4 \
+        libxt6t64 x11-xkb-utils xfonts-cyrillic xfonts-encodings xfonts-scalable xfonts-utils \
+        xserver-common xvfb; \
+    rm -rf /var/lib/apt/lists/*; \
+    playwright install chromium; \
+    python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True, args=["--no-sandbox"]); pg=b.new_page(); pg.set_content("<h1>ok</h1>"); assert pg.inner_text("h1")=="ok"; b.close(); p.stop(); print("playwright chromium ok")'; \
+    du -sh /root/.cache/ms-playwright
+
 # rpi 主程序与两个扩展。
 COPY --from=rpi-builder /rpi-out/bin/rpi /usr/local/bin/rpi
 COPY --from=ext-builder /src/target/release/librpi_orchestrator.so /data/pi/agent/extensions/librpi_orchestrator.so
