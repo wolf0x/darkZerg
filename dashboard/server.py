@@ -213,7 +213,11 @@ class Tracker:
             self.error = message
 
     def _resolve(self) -> str | None:
-        cmd = f"ls -t {self.session_dir}/*/*.jsonl 2>/dev/null | head -1"
+        # rpi 同时维护 *.jsonl.progress.jsonl（侧写文件）；只取主会话文件。
+        cmd = (
+            f"ls -t {self.session_dir}/*/*.jsonl 2>/dev/null "
+            r"| grep -v '\.progress\.jsonl$' | head -1"
+        )
         proc = run_docker(self.container, cmd)
         out = proc.stdout.decode("utf-8", "replace").strip()
         return out.splitlines()[0] if out else None

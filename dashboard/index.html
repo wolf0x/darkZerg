@@ -738,10 +738,16 @@
     } else if (s && s.lastTs) {
       var idle2 = state.now - s.lastTs;
       var subN = (state.activity && state.activity.subagents) || 0;
-      var busy = subN > 0 || idle2 < 12000;
+      var runningTools = 0;
+      state.items.forEach(function (it) {
+        (it.tools || []).forEach(function (t) { if (t.status === "running") runningTools++; });
+      });
+      var busy = subN > 0 || runningTools > 0 || idle2 < 12000;
       dot.className = "dot " + (busy ? "live" : "idle");
       if (subN > 0) {
         ptext.textContent = "子代理运行中 ×" + subN + " · 主会话等待中";
+      } else if (runningTools > 0) {
+        ptext.textContent = "工具执行中 ×" + runningTools + " · 最近事件 " + fmtDur(idle2) + " 前";
       } else {
         ptext.textContent = (busy ? "活动中" : "空闲") + " · 最近事件 " + fmtDur(idle2) + " 前";
       }
