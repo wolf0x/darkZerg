@@ -74,6 +74,24 @@ RUN set -eux; \
     tar -C / -Jxpf /tmp/s6-arch.tar.xz; \
     rm -f /tmp/s6-noarch.tar.xz /tmp/s6-arch.tar.xz
 
+# 安全评估 / 逆向 / 取证工具集。
+# nmap 的二进制带 cap_net_admin 文件能力，而容器默认 capability bounding set
+# 不含 NET_ADMIN，exec 会直接 EPERM；root 自带 NET_RAW 足够做 raw 扫描，故去掉。
+RUN set -eux; \
+    echo "wireshark-common wireshark-common/install-setuid boolean false" | debconf-set-selections; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        nmap sqlmap nikto ffuf gobuster dirsearch binwalk libimage-exiftool-perl \
+        steghide foremost gdb gdb-multiarch radare2 tshark netcat-openbsd socat \
+        python3 jq unzip binutils jadx apktool python3-pip; \
+    setcap -r /usr/lib/nmap/nmap; \
+    rm -rf /var/lib/apt/lists/*; \
+    nmap --version | head -1; \
+    sqlmap --version; \
+    jadx --version; \
+    r2 -v | head -1; \
+    tshark -v | head -1
+
 # rpi 主程序与两个扩展。
 COPY --from=rpi-builder /rpi-out/bin/rpi /usr/local/bin/rpi
 COPY --from=ext-builder /src/target/release/librpi_orchestrator.so /data/pi/agent/extensions/librpi_orchestrator.so
