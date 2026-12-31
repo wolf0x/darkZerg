@@ -57,7 +57,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        ca-certificates curl xz-utils bash findutils coreutils util-linux; \
+        ca-certificates curl xz-utils bash findutils coreutils util-linux nano less; \
     rm -rf /var/lib/apt/lists/*; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
