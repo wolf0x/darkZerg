@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/rpi-orchestrator",
+    "crates/rpi-goal",
+    "crates/rpi-abi-test-support",
+]
+resolver = "2"
+
+# 以下字段由 vendored 扩展通过 `*.workspace = true` 继承。
+[workspace.package]
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+authors = ["BigFish <bigfish1913@gmail.com>"]
+repository = "https://github.com/pi-rust/rpi-extension"
+
+[workspace.dependencies]
+# 锁定与宿主 rpi v1.6.0 兼容的插件 ABI SDK 版本。
+rpi-plugin-sdk = "=0.31.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustix = { version = "1", features = ["fs"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

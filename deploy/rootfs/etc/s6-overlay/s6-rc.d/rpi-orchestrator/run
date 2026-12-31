@@ -1,0 +1,54 @@
+#!/command/with-contenv bash
+# s6 longrun：监督 rpi 主进程（orchestrator）。
+#
+# SDD §5.1 的 run 脚本原样是 `rpi --continue --session-dir /data/sessions -c /data/workspace`。
+# 与 rpi v1.6.0 的实际 CLI 对照后做了两处修正（见 README「与 SDD 的偏差」）：
+#   1. rpi 的 `-c` 是 `--continue` 的短选项，不是 cwd；工作目录用 `cd` 设置。
+#   2. `--continue` 在会话目录为空时以 “no session matches the most recent session”
+#      退出，会导致新容器启动即崩溃循环；这里仅在存在会话文件时才追加 `--continue`。
+set -euo pipefail
+
+: "${RPI_CODING_AGENT_DIR:=/data/pi/agent}"
+: "${RPI_CODING_AGENT_SESSION_DIR:=/data/sessions}"
+: "${RPI_ORCHESTRATOR_AGENTS_DIR:=/data/pi/agent/agents}"
+: "${RPI_ORCHESTRATOR_GUIDE:=1}"
+: "${RPI_WORKSPACE:=/data/workspace}"
+export RPI_CODING_AGENT_DIR RPI_CODING_AGENT_SESSION_DIR \
+       RPI_ORCHESTRATOR_AGENTS_DIR RPI_ORCHESTRATOR_GUIDE
+
+mkdir -p "${RPI_CODING_AGENT_SESSION_DIR}" "${RPI_WORKSPACE}"
+cd "${RPI_WORKSPACE}"
+
+args=("--session-dir" "${RPI_CODING_AGENT_SESSION_DIR}")
+if find "${RPI_CODING_AGENT_SESSION_DIR}" -type f -name '*.jsonl' \
+        ! -name '*.progress.jsonl' -print -quit 2>/dev/null | grep -q .; then
+    args=("--continue" "${args[@]}")
+    echo "[zerg] resuming most recent session under ${RPI_CODING_AGENT_SESSION_DIR}" >&2
+else
+    echo "[zerg] no previous session; starting a fresh one" >&2
+fi
+
+# 可选的额外参数（例如 --console / --model ...）；空格分隔，不支持带空格的参数。
+if [[ -n "${RPI_EXTRA_ARGS:-}" ]]; then
+    read -r -a extra <<< "${RPI_EXTRA_ARGS}"
+    args+=("${extra[@]}")
+fi
+
+echo "[zerg] exec rpi ${args[*]}" >&2
+
+rpi_bin="${RPI_BIN:-/usr/local/bin/rpi}"
+if [[ -t 0 && -t 1 ]]; then
+    # 有 TTY：直接 exec，rpi 直接接收 s6 / docker stop 的 SIGTERM（AC-7）。
+    exec "${rpi_bin}" "${args[@]}"
+fi
+
+# 无 TTY（s6 默认场景）：rpi 会自动降级到一次性 --print 模式并很快退出，
+# s6 将无限重启。这里用 script(1) 分配 pty 让 TUI 常驻；stdin=/dev/null 时
+# script 不会因 EOF 结束会话（见 script(1) BUGS/NOTES）。
+if command -v script >/dev/null 2>&1; then
+    cmd="$(printf '%q ' "${rpi_bin}" "${args[@]}")"
+    echo "[zerg] no tty; running under script(1) pty: ${cmd}" >&2
+    exec script -q -f -e -c "${cmd}" /dev/null
+fi
+echo "[zerg] warning: no tty and script(1) unavailable; rpi may exit immediately" >&2
+exec "${rpi_bin}" "${args[@]}"

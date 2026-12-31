@@ -1,0 +1,9 @@
+target/
+.reference/
+.cache/
+.git/
+.gitignore
+.workbuddy/
+**/*.dll
+**/*.pdb
+**/__pycache__/

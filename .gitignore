@@ -1,0 +1,9 @@
+/target/
+/.reference/
+/.cache/
+/.workbuddy/
+*.dll
+*.pdb
+*.so
+*.dylib
+debug.log

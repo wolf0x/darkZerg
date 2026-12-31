@@ -1,0 +1,44 @@
+name: zerg
+
+services:
+  rpi-orchestrator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        RPI_VERSION: "1.6.0"
+        S6_OVERLAY_VERSION: "3.2.3.2"
+    image: zerg-kali:latest
+    container_name: zerg-ctf
+    # s6-overlay 自己就是 PID 1，不要再叠加 Docker 的 init。
+    init: false
+    # rpi 默认进入 TUI；保留 pty 以便 docker attach / compose attach 交互。
+    tty: true
+    stdin_open: true
+    environment:
+      RPI_CODING_AGENT_DIR: /data/pi/agent
+      RPI_CODING_AGENT_SESSION_DIR: /data/sessions
+      RPI_ORCHESTRATOR_AGENTS_DIR: /data/pi/agent/agents
+      RPI_ORCHESTRATOR_GUIDE: "1"
+      RPI_ORCHESTRATOR_STALL_WAVES: "3"
+      # 模型凭据（三选一，见 README）：
+      #  1) 在命名卷/绑定挂载里放 /data/pi/agent/models.json + RPI_GATEWAY_API_KEY
+      #  2) ANTHROPIC_API_KEY / OPENAI_API_KEY
+      #  3) docker cp models.json 进容器后 docker restart
+      # RPI_GATEWAY_API_KEY: ""
+      # 可选额外启动参数，如 "--console" 或 "--model gateway/<id>"
+      # RPI_EXTRA_ARGS: ""
+    volumes:
+      - zerg-sessions:/data/sessions
+      - zerg-workspace:/data/workspace
+    stop_grace_period: 30s
+    restart: unless-stopped
+    # 安全加固（SDD §7.3）：不挂 docker.sock，禁止提权。
+    # 需要更强隔离时可再加：read_only: true + tmpfs + S6_READ_ONLY_ROOT=1，
+    # 或使用非特权用户运行（需相应调整 /data 权限）。
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  zerg-sessions:
+  zerg-workspace:
