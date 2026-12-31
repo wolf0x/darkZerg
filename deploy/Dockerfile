@@ -45,6 +45,8 @@ RUN cargo install rpi-cli --version "${RPI_VERSION}" --root /rpi-out \
 FROM ${KALI_IMAGE}
 
 ARG S6_OVERLAY_VERSION=3.2.3.2
+# seclists 体积约 560 MB（解包后 >1 GB）；官方镜像偶发 502，可用 --build-arg INSTALL_SECLISTS=0 跳过。
+ARG INSTALL_SECLISTS=1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     RPI_CODING_AGENT_DIR=/data/pi/agent \
@@ -74,7 +76,8 @@ RUN set -eux; \
     tar -C / -Jxpf /tmp/s6-arch.tar.xz; \
     rm -f /tmp/s6-noarch.tar.xz /tmp/s6-arch.tar.xz
 
-# 安全评估 / 逆向 / 取证工具集。
+# 安全评估 / 逆向 / 取证工具集 + 基础小工具 / 编译链 / 本地 Web 运行时 / 字典
+# （TSecBench 题型的必要能力，对照 TOOLING.md）。
 # nmap 的二进制带 cap_net_admin 文件能力，而容器默认 capability bounding set
 # 不含 NET_ADMIN，exec 会直接 EPERM；root 自带 NET_RAW 足够做 raw 扫描，故去掉。
 RUN set -eux; \
@@ -84,13 +87,42 @@ RUN set -eux; \
         nmap sqlmap nikto ffuf gobuster dirsearch binwalk libimage-exiftool-perl \
         steghide foremost gdb gdb-multiarch radare2 tshark netcat-openbsd socat \
         python3 jq unzip binutils jadx apktool python3-pip; \
+    apt-get install -y --no-install-recommends \
+        file xxd bsdextrautils zip wget git tcpdump build-essential python3-dev \
+        php-cli nodejs ruby golang apksigner wordlists; \
     setcap -r /usr/lib/nmap/nmap; \
     rm -rf /var/lib/apt/lists/*; \
     nmap --version | head -1; \
     sqlmap --version; \
     jadx --version; \
     r2 -v | head -1; \
-    tshark -v | head -1
+    tshark -v | head -1; \
+    file --version | head -1; \
+    gcc --version | head -1; \
+    node --version; \
+    php --version | head -1; \
+    go version
+
+# 可选：seclists 大字典（约 560 MB）。官方镜像偶发 502 时自动回落到清华镜像。
+RUN set -eux; \
+    if [ "${INSTALL_SECLISTS}" = "1" ]; then \
+        apt-get update; \
+        if ! apt-get install -y --no-install-recommends seclists; then \
+            echo "deb https://mirrors.tuna.tsinghua.edu.cn/kali kali-rolling main contrib non-free non-free-firmware" \
+                > /etc/apt/sources.list.d/tuna.list; \
+            apt-get update; \
+            apt-get install -y --no-install-recommends seclists; \
+        fi; \
+        rm -rf /var/lib/apt/lists/*; \
+        test -d /usr/share/seclists/Discovery; \
+    fi
+
+# Python 工具库：密码协议 / Mach-O 解析 / 写 mock 服务 / 前端无头浏览器驱动。
+# Kali 是 externally-managed 环境，需要 --break-system-packages。
+RUN set -eux; \
+    pip install --no-cache-dir --break-system-packages \
+        pycryptodome lief flask pyjwt playwright; \
+    python3 -c 'import Crypto, lief, flask, jwt, playwright; print("pip tools ok")'
 
 # rpi 主程序与两个扩展。
 COPY --from=rpi-builder /rpi-out/bin/rpi /usr/local/bin/rpi

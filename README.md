@@ -42,6 +42,7 @@
 │   ├── acceptance.sh                 # 容器级验收（AC-6 / AC-7 + 镜像自检）
 │   └── testdata/fake-rpi.sh          # 离线验收用的哑 rpi
 ├── Makefile
+├── TOOLING.md                        # 按 TSecBench 题型的工具清单与安装状态对照
 └── zergsdd.md                        # 原始设计文档
 ```
 
