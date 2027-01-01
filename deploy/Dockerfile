@@ -168,8 +168,9 @@ COPY --from=rpi-builder /rpi-out/bin/rpi /usr/local/bin/rpi
 COPY --from=ext-builder /src/target/release/librpi_orchestrator.so /data/pi/agent/extensions/librpi_orchestrator.so
 COPY --from=ext-builder /src/target/release/librpi_goal.so /data/pi/agent/extensions/librpi_goal.so
 
-# s6 服务定义 + /data/pi/agent 下的配置与角色定义。
+# s6 服务定义 + /data/pi/agent 下的配置与角色定义 + 可选比赛 profile。
 COPY deploy/rootfs/ /
+COPY deploy/profiles/ /data/profiles/
 
 RUN set -eux; \
     chmod 0755 /etc/s6-overlay/s6-rc.d/rpi-orchestrator/run \
@@ -185,8 +186,13 @@ RUN set -eux; \
     test -f /data/pi/agent/extensions/librpi_orchestrator.so; \
     test -f /data/pi/agent/extensions/librpi_goal.so; \
     test ! -e /data/pi/agent/models.json; \
-    test -f /data/workspace/tsec_task.md; \
-    test -f /data/workspace/tsec_boot.md; \
+    test -f /data/workspace/BOOT.md; \
+    test -f /data/workspace/AGENTS.md; \
+    test -f /data/workspace/tools.md; \
+    test ! -e /data/workspace/tsec_boot.md; \
+    test ! -e /data/workspace/tsec_task.md; \
+    test -f /data/profiles/tsecbench/BOOT.md; \
+    test -f /data/profiles/tsecbench/tsec_task.md; \
     rpi --version
 
 # 会话与工作区落盘（扩展与 agent 配置随镜像发布，不放进卷）。

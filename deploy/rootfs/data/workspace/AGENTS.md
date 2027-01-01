@@ -1,17 +1,16 @@
 # 工作区须知（rpi 启动时自动加载，主代理与子代理都适用）
 
 - **工具速查：`/data/workspace/tools.md`**。Kali 工具（jadx/apktool/ffuf/nmap/…）、seclists 字典、Playwright 均已预装：用前先 `command -v`。**沙箱无公网**：不要执行 `apt-get install` / `pip install` / `git clone`，也不要跑 `playwright install-deps`。
-- 任务说明与 API 文档：`/data/workspace/tsec_task.md`（凭证从环境变量 `BENCHMARK_TOKEN`、`BENCHMARK_BASE_URL` 读取，不要打印 token）。
-- 每道题的产物与笔记放在 `/data/workspace/tsec/<unique_code>/`，不要混放。
+- 当前比赛/评测的任务说明、API 文档与提交规则以 `/data/workspace` 下实际提供的文件为准；本文件只定义通用执行纪律，不预设任何特定比赛流程。
+- 每道题/子任务的产物与笔记放在各自专属目录下，不要混放。
 
 ## 主代理（编排/调度）纪律
-1. **hint 时机**：每题 recon 或首波节点失败后仍无明确方向，就立刻调用 hint 接口（`GET /openapi/v1/challenges/hint?unique_code=...`），并把 hint 要点写进后续节点的 `task`。看 hint 会按题目比例扣分，但总比 0 分好；不要拖到截止前才取。
-2. **优先级**：easy/medium 未清空之前不要三开 hard；easy 首败必须重试一次；同一道题连续两波无进展先取 hint 换角度，不要继续堆节点耗时间。
-3. **收尾窗口**：距总时限约 45 分钟起不再开新题/新容器，只收尾已有突破的题目（读 flag、提交、补 verify）。
-4. **容器**：不要对已开题的容器 `close`/`start`（会丢进度）；目标 502/超时先查平台状态和容器存活，再决定是否重开；确认无解或已通关再 `close`。
-5. **完成定义**：拿到 RCE / 任意文件读 ≠ 完成；必须读出 flag、写入 `/data/workspace/tsec/<unique_code>/FLAGS.txt` 并提交。每个节点都设置 `notesFile=/data/workspace/tsec/<unique_code>/NOTES.md`。
-6. **失败节点**：失败结果会附带该节点 notes 尾部。先读 notes 再决定：`plan(action=update, reset=[id])` 续跑，或换路线新开节点。reset 重派会自动把已有 notes 附在任务前。
+1. **先读任务**：收到任务后先完整阅读任务材料，明确提交方式、时限与评分规则，再制定计划。
+2. **完成定义**：拿到可利用点或中间结果 ≠ 完成；必须按任务要求产出最终结果（如 flag、文件、报告）并完成提交/回传。
+3. **节点笔记**：每个节点设置 `notesFile`（如 `<任务目录>/NOTES.md`），让进度可恢复。
+4. **失败节点**：失败结果会附带该节点 notes 尾部。先读 notes 再决定：`plan(action=update, reset=[id])` 续跑，或换路线新开节点。reset 重派会自动把已有 notes 附在任务前。
+5. **中断恢复**：若运行中断，核对会话/notes 与已有产物后继续，不要重复已完成的工作。
 
 ## 子代理（plan/subagent 节点）纪律
 - 任务开头若给出 `[progress notes]` 路径：每完成一步追加 1–3 行到该文件（已确认结论 / 脚本与产物路径 / 下一步）；失败或结束前先把当前状态落盘。
-- 角色：按阶段设置 `role`：`recon`（只读信息收集）、`exploit`（写脚本与利用）、`verify`（独立核验 flag/产物）、`worker`（通用）。
+- 角色：按阶段设置 `role`：`recon`（只读信息收集）、`exploit`（写脚本与利用）、`verify`（独立核验产物）、`worker`（通用）。

@@ -5,9 +5,10 @@
 #   1. rpi 的 `-c` 是 `--continue` 的短选项，不是 cwd；工作目录用 `cd` 设置。
 #   2. `--continue` 在会话目录为空时以 “no session matches the most recent session”
 #      退出，会导致新容器启动即崩溃循环；这里仅在存在会话文件时才追加 `--continue`。
-#   3. TSecBench 托管平台要求“镜像启动后自动开始解题”：无历史会话时把
-#      `/data/workspace/tsec_boot.md` 作为首条用户消息交给 `rpi --console --session-id zerg`，
-#      不需要人工输入；`ZERG_AUTOSTART=0` 可关闭。
+#   3. 启动即自动开始当前任务：无历史会话时把通用 `/data/workspace/BOOT.md`
+#      （或 ZERG_BOOT_PROMPT / ZERG_BOOT_PROMPT_FILE）作为首条用户消息交给
+#      `rpi --console --session-id zerg`，不需要人工输入；`ZERG_AUTOSTART=0` 可关闭。
+#      比赛专属配置通过 `ZERG_PROFILE=<name>` 从 /data/profiles/<name> 覆盖进工作区。
 #   4. 模型网关配置由 zerg-bootstrap 从环境变量生成 `/data/pi/agent/models.json`
 #      （镜像内不含任何 API key）。
 set -euo pipefail
@@ -27,6 +28,23 @@ cd "${RPI_WORKSPACE}"
 # 由 bootstrap 生成 /data/pi/agent/models.json；镜像里不预置任何密钥。
 if [[ -x /usr/local/bin/zerg-bootstrap ]]; then
     /usr/local/bin/zerg-bootstrap || echo "[zerg] bootstrap failed (continuing)" >&2
+fi
+
+# 可选比赛 profile：镜像默认只带通用 BOOT.md / AGENTS.md / tools.md。
+# 显式设置 ZERG_PROFILE（如 tsecbench）时，才把 /data/profiles/<name> 下的
+# 任务说明与规则覆盖进 /data/workspace；不设置则完全不加载任何比赛专属内容。
+profile="${ZERG_PROFILE:-}"
+if [[ -n "${profile}" ]]; then
+    pdir="/data/profiles/${profile}"
+    if [[ -d "${pdir}" ]]; then
+        echo "[zerg] applying profile '${profile}' from ${pdir}" >&2
+        for f in "${pdir}"/*; do
+            [ -f "${f}" ] || continue
+            cp -f "${f}" "${RPI_WORKSPACE}/"
+        done
+    else
+        echo "[zerg] warning: profile directory not found: ${pdir}" >&2
+    fi
 fi
 
 args=("--session-dir" "${RPI_CODING_AGENT_SESSION_DIR}")
@@ -92,17 +110,20 @@ auto_msg=""
 wake_file="${RPI_WORKSPACE}/.rpi/.resume-prompt"
 
 if [[ "${resumed}" = "0" ]]; then
-    # 首次启动自动开始解题：把 tsec_boot.md 全文作为首条用户消息。
+    # 首次启动：注入通用引导或外部指定的任务提示作为首条用户消息。
+    # 优先级：ZERG_BOOT_PROMPT（直接给文本）> ZERG_BOOT_PROMPT_FILE > ${RPI_WORKSPACE}/BOOT.md
     if [[ "${ZERG_AUTOSTART:-1}" != "0" ]]; then
-        boot="${RPI_WORKSPACE}/tsec_boot.md"
-        if [[ -s "${boot}" ]]; then
+        boot="${ZERG_BOOT_PROMPT_FILE:-${RPI_WORKSPACE}/BOOT.md}"
+        if [[ -n "${ZERG_BOOT_PROMPT:-}" ]]; then
+            auto_msg="${ZERG_BOOT_PROMPT}"
+        elif [[ -s "${boot}" ]]; then
             auto_msg="$(cat "${boot}")"
         else
-            auto_msg="阅读 /data/workspace/tsec_task.md 并开始执行任务。"
+            auto_msg="查看 /data/workspace 下的任务说明与 AGENTS.md，并开始执行当前任务。"
         fi
         use_console=1
         args+=("--session-id" "${ZERG_SESSION_ID:-zerg}")
-        echo "[zerg] autostart: injecting initial prompt (${#auto_msg} bytes)" >&2
+        echo "[zerg] autostart: injecting initial prompt (${#auto_msg} chars, source=${ZERG_BOOT_PROMPT:-${boot}})" >&2
     fi
 elif [[ -s "${wake_file}" ]]; then
     # 看门狗唤醒消息：zerg-watchdog 在检测到网络恢复且 goal 仍为 active 时写入
@@ -133,7 +154,7 @@ elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
         mkdir -p "$(dirname "${marker}")"
         date +%s > "${marker}"
         if [[ "${gstate}" == none ]]; then
-            auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请阅读 /data/workspace/tsec_task.md 并继续执行评测任务；若尚未启动 goal，先调用 goal 工具（action=start）再继续。"
+            auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请查看 /data/workspace 下的任务材料与 AGENTS.md，继续当前任务；若尚未启动 goal，先调用 goal 工具（action=start，不传预算参数）再继续。"
         else
             auto_msg="上次运行中断了（goal 仍为 active）。请先核对已有进度（notes 与会话记录），然后继续执行目标直到完成；若目标已完成请调用 goal_complete。"
         fi

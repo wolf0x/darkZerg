@@ -41,6 +41,11 @@ services:
       # RPI_GATEWAY_API_KEY: ""
       # 可选额外启动参数，如 "--console" 或 "--model gateway/<id>"
       # RPI_EXTRA_ARGS: ""
+      # 启动引导：默认使用镜像内通用 /data/workspace/BOOT.md。
+      # 需要跑 TSecBench 时设 ZERG_PROFILE: "tsecbench"（覆盖工作区规则与任务文档），
+      # 或用 ZERG_BOOT_PROMPT_FILE 指向挂载进来的自定义启动提示。
+      # ZERG_PROFILE: "tsecbench"
+      # ZERG_BOOT_PROMPT_FILE: /data/workspace/BOOT.md
     volumes:
       - zerg-sessions:/data/sessions
       - zerg-workspace:/data/workspace

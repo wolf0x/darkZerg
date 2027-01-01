@@ -38,7 +38,9 @@
 │       ├── usr/local/bin/zerg-watchdog      # 网络/进程恢复看门狗
 │       ├── usr/local/bin/zerg-bootstrap     # 按环境变量生成 models.json（镜像内不存密钥）
 │       └── data/pi/agent/{settings.json, models.json.example, agents/*.md}
-│       └── data/workspace/{AGENTS.md, tools.md, tsec_boot.md, tsec_task.md}
+│       └── data/workspace/{BOOT.md, AGENTS.md, tools.md}
+│   ├── profiles/                     # 可选比赛 profile（按需覆盖工作区，不参与默认启动）
+│   │   └── tsecbench/{BOOT.md, AGENTS.md, tsec_task.md}
 ├── dashboard/
 │   ├── server.py                     # 实时看板服务（只读容器内最新会话 jsonl，仅监听 127.0.0.1）
 │   └── index.html                    # 单页看板：推理过程 / 工具调用 / 目标与统计
@@ -91,7 +93,7 @@ docker compose -f deploy/docker-compose.yml up -d
 docker compose -f deploy/docker-compose.yml logs -f
 ```
 
-s6 作为 PID 1 拉起 `rpi-orchestrator` 服务（longrun）；`rpi` 崩溃会被自动拉起并 `--continue` 恢复最近会话（首次无会话时**自动**以 `--console` 发送 `/data/workspace/tsec_boot.md` 启动解题，`ZERG_AUTOSTART=0` 可关闭）。
+s6 作为 PID 1 拉起 `rpi-orchestrator` 服务（longrun）；`rpi` 崩溃会被自动拉起并 `--continue` 恢复最近会话。首次无会话时**自动**以 `--console` 发送通用引导 `/data/workspace/BOOT.md` 作为首条用户消息（`ZERG_AUTOSTART=0` 可关闭）；镜像默认不绑定任何特定比赛，任务材料由 `/data/workspace` 提供。
 
 ### 4. 上传到 TSecBench 托管平台
 
@@ -110,7 +112,9 @@ docker save zerg-kali:latest | gzip -1 > agent.tar.gz   # 约 1.2GB（未压缩 
 | `MODEL_BASE_URL` | 可选，默认 `http://api.deepseek.com.tsecbench.gw/v1`（原地址 `https://api.deepseek.com/v1` 按网关规则改写） |
 | `MODEL_ID` | 可选，默认 `deepseek-flash`；必须是平台白名单内的模型 |
 
-启动后：`zerg-bootstrap` 生成 `/data/pi/agent/models.json`（权限 600）→ s6 拉起 `rpi --console --session-id zerg "<tsec_boot.md>"` → rpi 自动建立 goal 并开始 `tsec_task.md` 流程。容器内无预置任何密钥；`tsec_task.md` 从环境变量读 `BENCHMARK_TOKEN` / `BENCHMARK_BASE_URL`。
+**启动顺序（通用）**：`ENTRYPOINT ["/init"]`（s6 PID 1）→ `rpi-orchestrator/run` → `zerg-bootstrap` 按环境变量生成 `/data/pi/agent/models.json`（权限 600）→ 若设了 `ZERG_PROFILE`，把 `/data/profiles/<name>` 覆盖进 `/data/workspace` → 无历史会话时把 `ZERG_BOOT_PROMPT` / `ZERG_BOOT_PROMPT_FILE` / `/data/workspace/BOOT.md` 作为首条用户消息交给 `rpi --console --session-id zerg` → 模型读取工作区任务材料并开启 goal。
+
+跑 TSecBench 时在平台环境变量中设 `ZERG_PROFILE=tsecbench`，即可把 `/data/profiles/tsecbench/{BOOT.md,AGENTS.md,tsec_task.md}` 覆盖进工作区（该 profile 的启动提示已禁止在 `goal(action=start)` 上传预算参数）；跑其他比赛时不需要 profile，直接挂载任务文件到 `/data/workspace` 或用 `ZERG_BOOT_PROMPT_FILE` 指定启动提示。容器内无预置任何密钥；TSecBench 的 `tsec_task.md` 从环境变量读 `BENCHMARK_TOKEN` / `BENCHMARK_BASE_URL`。
 
 **交互 / 下达任务：**
 
@@ -185,7 +189,10 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `MODEL_BASE_URL` | `http://api.deepseek.com.tsecbench.gw/v1` | 模型网关地址（平台网关规则：原域名 + `.tsecbench.gw`，`https`→`http`） |
 | `MODEL_ID` | `deepseek-flash` | 模型 ID（须在平台白名单内） |
 | `MODEL_PROVIDER` | `gateway` | models.json 里的 provider 名 |
-| `ZERG_AUTOSTART` | `1` | `0` 关闭“首次启动自动发送 tsec_boot.md 首条消息” |
+| `ZERG_PROFILE` | 空 | 比赛 profile 名，如 `tsecbench`；设置后把 `/data/profiles/<name>/*` 覆盖进 `/data/workspace` |
+| `ZERG_BOOT_PROMPT` | 空 | 首条用户消息文本（最高优先级，覆盖 BOOT.md） |
+| `ZERG_BOOT_PROMPT_FILE` | `${RPI_WORKSPACE}/BOOT.md` | 首条用户消息来源文件（可被挂载任务提示覆盖） |
+| `ZERG_AUTOSTART` | `1` | `0` 关闭“首次启动自动发送 BOOT.md 首条消息” |
 | `ZERG_AUTO_RESUME` | `1` | `0` 关闭“--continue 且 goal active 时自动注入续跑提示” |
 | `ZERG_SESSION_ID` | `zerg` | 自动启动使用的会话 ID |
 | `RPI_EXTRA_ARGS` | 空 | 追加给 `rpi` 的参数（空格分隔，如 `--model gateway/x --console`） |

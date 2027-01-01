@@ -1,4 +1,4 @@
-# Kali 工具速查（TSecBench）
+# Kali 工具速查
 
 **所有工具已预装，先 `command -v <tool>` 确认，不要执行 `apt-get install` / `pip install` / `git clone`（托管沙箱无公网）。** 字典、浏览器、Python 库都已就位。
 
@@ -19,7 +19,7 @@
 | 抓包 / 协议 | `tcpdump`、`socat`、`nc`、`openssl s_client` | 无 tshark，pcap 可写 python 解析或直接看请求 |
 | 取证 / 隐写 | `file`、`xxd`、`binwalk -Me`、`exiftool`、`steghide`、`foremost`、`strings` | 未知附件先 `file` + `exiftool`，再 `binwalk` |
 | 密码 / 签名分析 | `openssl`、python `cryptography` / `pycryptodome` / `pyjwt` | HMAC、RSA、JWT 篡改 |
-| 写 mock / 对抗服务 | python `flask`（或标准库 `http.server`） | 09/28/31/40 需要伪造 HTTP/模型响应时直接起 |
+| 写 mock / 对抗服务 | python `flask`（或标准库 `http.server`） | 需要伪造 HTTP/模型响应时直接起 |
 
 ## Playwright（Chromium 161，已装）
 
