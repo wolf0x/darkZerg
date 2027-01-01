@@ -138,6 +138,7 @@ docker compose -f deploy/docker-compose.yml exec zerg-ctf \
 - `dispatch`: 一次推进一波（wave）就绪节点，批大小 `maxParallel`（1..16，默认 4）；每个子进程：
   `rpi -p --no-session --exclude-tools subagent,plan,dispatch,delegate_task,ask_user,goal,goal_complete,goal_blocked,goal_wait [--tools <role 白名单>] [--provider .. --model ..]`，
   环境变量 `RPI_MAX_TURNS_PER_RUN=<node.maxTurns>`（1..64，默认 8），墙钟超时（10..3600s，默认 300），取消/超时 kill 整个进程组。
+- **轻量并发优势**：rpi 以 Rust 实现，单个子进程常驻内存很小，6–8 个在飞子代理（`maxParallel` 可达 16）的宿主机内存开销可控；实际并发上限主要来自目标容器隔离、平台靶场槽位与模型网关吞吐，而非本机内存。这也是比赛 profile 敢于把并发从 3 提到 6–8 的工程依据。
 - **进度笔记与续跑**：节点可声明 `notesFile`（省略时默认 `.rpi/orchestrator-notes/<id>.md`）。dispatch 把该路径写进子代理任务（要求每步追加 1–3 行）；文件已有内容时自动取尾部（≤3000 字节）前置为 `[resume notes]` 续跑上下文；节点失败时把笔记尾部（≤1800 字节）附在失败结果里回传主控。`reset` 同一节点后重派即自动续跑。
 - **逐节点验收**：子进程退出码 0 之后，若声明 `expectFile` 则检查文件存在；若声明 `verify` 则执行命令并要求 exit 0；不满足标记 `failed`。`failed` 的下游传递性 `skipped`。
 - **无进展检测**：ready set 为空但仍有 `pending` 节点 → 返回 `no progress` 错误，不空转。
