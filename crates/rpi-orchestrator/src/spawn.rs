@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use rpi_plugin_sdk::process::ProcessTree;
 
 use crate::control::Control;
+use crate::trace::{NodeTrace, Trace, TraceContext};
 
 /// One-shot print children have no dialog UI or persistent conversation.
 /// They cannot manage the parent goal or delegate another task.
@@ -129,6 +130,7 @@ pub(crate) fn prepare_pipes(child: &Child) -> std::io::Result<()> {
 /// whenever this session runs on anything else, or on a provider the default does
 /// not authenticate. Callers therefore resolve the effective pair from
 /// [`crate::host::parent_selection`] first and always pass it down.
+#[allow(dead_code)]
 pub fn child_command(
     exe: &Path,
     max_turns: u64,
@@ -136,16 +138,41 @@ pub fn child_command(
     model: Option<&str>,
     tools: Option<&str>,
 ) -> Command {
+    child_command_with_trace(exe, max_turns, provider, model, tools, None)
+}
+
+/// Same as [`child_command`], but when `trace` supplies `(session_dir,
+/// session_id)` the child persists its own isolated JSONL session so the
+/// read-only sidecar can observe tool call timestamps and outcomes. Production
+/// calls pass `None` and keep `--no-session`.
+pub fn child_command_with_trace(
+    exe: &Path,
+    max_turns: u64,
+    provider: Option<&str>,
+    model: Option<&str>,
+    tools: Option<&str>,
+    trace: Option<(&Path, &str)>,
+) -> Command {
     let mut command = Command::new(exe);
-    command
-        .arg("-p")
-        // Ephemeral session: a one-shot worker has nothing to resume, and its
-        // session file would otherwise be written into the parent's project
-        // `.rpi/sessions/` directory — one ~2 MB file per delegation.
-        .arg("--no-session")
-        // Recursion guard: the child must not offer `subagent`/`plan`/`dispatch`.
-        .arg("--exclude-tools")
-        .arg(EXCLUDED_TOOLS);
+    command.arg("-p");
+    match trace {
+        Some((session_dir, session_id)) => {
+            // Opt-in observability only: isolated session dir + exact id.
+            command
+                .arg("--session-id")
+                .arg(session_id)
+                .arg("--session-dir")
+                .arg(session_dir);
+        }
+        None => {
+            // Ephemeral session: a one-shot worker has nothing to resume, and
+            // its session file would otherwise be written into the parent's
+            // project `.rpi/sessions/` directory — one ~2 MB file per delegation.
+            command.arg("--no-session");
+        }
+    }
+    // Recursion guard: the child must not offer `subagent`/`plan`/`dispatch`.
+    command.arg("--exclude-tools").arg(EXCLUDED_TOOLS);
     // Role tool allowlist (SDD §5.4): narrows what the child may call. The
     // denylist above stays in force regardless.
     if let Some(tools) = tools.map(str::trim).filter(|value| !value.is_empty()) {
@@ -246,10 +273,7 @@ pub fn run(
     control: &Control,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .map_err(|err| format!("cannot resolve the rpi executable: {err}"))?;
-    run_with_exe(
-        &exe,
+    run_with_trace(
         task,
         max_turns,
         timeout_secs,
@@ -258,11 +282,13 @@ pub fn run(
         tools,
         control,
         cwd,
+        None,
+        None,
     )
 }
 
 /// Run one delegation with an explicit executable (test seam).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn run_with_exe(
     exe: &Path,
     task: &str,
@@ -274,14 +300,97 @@ pub fn run_with_exe(
     control: &Control,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
+    run_with_exe_trace(
+        exe,
+        task,
+        max_turns,
+        timeout_secs,
+        provider,
+        model,
+        tools,
+        control,
+        cwd,
+        None,
+        None,
+    )
+}
+
+/// Run with an optional read-only observability sidecar. `trace` and `ctx` are
+/// either both `Some` or both `None`; when `None`, no trace files are touched
+/// and the child command is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_trace(
+    task: &str,
+    max_turns: u64,
+    timeout_secs: u64,
+    provider: Option<&str>,
+    model: Option<&str>,
+    tools: Option<&str>,
+    control: &Control,
+    cwd: Option<&Path>,
+    trace: Option<&Trace>,
+    ctx: Option<&TraceContext>,
+) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("cannot resolve the rpi executable: {err}"))?;
+    run_with_exe_trace(
+        &exe,
+        task,
+        max_turns,
+        timeout_secs,
+        provider,
+        model,
+        tools,
+        control,
+        cwd,
+        trace,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_exe_trace(
+    exe: &Path,
+    task: &str,
+    max_turns: u64,
+    timeout_secs: u64,
+    provider: Option<&str>,
+    model: Option<&str>,
+    tools: Option<&str>,
+    control: &Control,
+    cwd: Option<&Path>,
+    trace: Option<&Trace>,
+    ctx: Option<&TraceContext>,
+) -> Result<String, String> {
     // Fail before launching anything if already cancelled.
     control.check()?;
-    let mut command = child_command(exe, max_turns, provider, model, tools);
+    let mut node_trace = match (trace, ctx) {
+        (Some(trace), Some(ctx)) => Some(NodeTrace::start(trace, ctx, max_turns, timeout_secs)),
+        _ => None,
+    };
+    let session_dir = trace.map(Trace::session_dir);
+    let command_trace = match (session_dir.as_deref(), ctx) {
+        (Some(dir), Some(ctx)) => Some((dir, ctx.session_id())),
+        _ => None,
+    };
+    let mut command =
+        child_command_with_trace(exe, max_turns, provider, model, tools, command_trace);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let (mut child, tree) = spawn_command(&mut command)
-        .map_err(|err| format!("failed to start subagent `{}`: {err}", exe.display()))?;
+    let (mut child, tree) = match spawn_command(&mut command) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return finish_trace(
+                Err(format!(
+                    "failed to start subagent `{}`: {err}",
+                    exe.display()
+                )),
+                node_trace,
+                "spawn_failed",
+            );
+        }
+    };
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     // Drain stdout/stderr on their own threads so a chatty child cannot block on
@@ -301,11 +410,18 @@ pub fn run_with_exe(
     loop {
         if control.is_cancelled() {
             kill_and_reap(&mut child, &tree);
-            return Err("subagent cancelled".into());
+            return finish_trace(Err("subagent cancelled".into()), node_trace, "cancelled");
         }
         if Instant::now() >= deadline {
             kill_and_reap(&mut child, &tree);
-            return Err(format!("subagent timed out after {timeout_secs}s"));
+            return finish_trace(
+                Err(format!("subagent timed out after {timeout_secs}s")),
+                node_trace,
+                "timeout",
+            );
+        }
+        if let Some(node_trace) = node_trace.as_mut() {
+            node_trace.sample();
         }
         let slice = deadline
             .saturating_duration_since(Instant::now())
@@ -316,14 +432,14 @@ pub fn run_with_exe(
                     Ok(text) => text,
                     Err(error) => {
                         kill_and_reap(&mut child, &tree);
-                        return Err(error);
+                        return finish_trace(Err(error), node_trace, "collect_error");
                     }
                 };
                 let stderr_text = match collect_reader(err_reader, deadline, control) {
                     Ok(text) => text,
                     Err(error) => {
                         kill_and_reap(&mut child, &tree);
-                        return Err(error);
+                        return finish_trace(Err(error), node_trace, "collect_error");
                     }
                 };
                 if !status.success() && !stderr_text.trim().is_empty() {
@@ -335,20 +451,45 @@ pub fn run_with_exe(
                     // Name the binding in the failure: without it a `No API key` or
                     // `No model matches` from the child is unattributable, and the
                     // caller can only guess again.
-                    return Err(failure_message(status.code(), provider, model, &text));
+                    return finish_trace(
+                        Err(failure_message(status.code(), provider, model, &text)),
+                        node_trace,
+                        "exited_nonzero",
+                    );
                 }
                 if text.trim().is_empty() {
-                    return Ok("[child exited successfully without a final text report]".into());
+                    return finish_trace(
+                        Ok("[child exited successfully without a final text report]".into()),
+                        node_trace,
+                        "ok",
+                    );
                 }
-                return Ok(text);
+                return finish_trace(Ok(text), node_trace, "ok");
             }
             Ok(None) => continue,
             Err(err) => {
                 kill_and_reap(&mut child, &tree);
-                return Err(format!("failed while waiting for subagent: {err}"));
+                return finish_trace(
+                    Err(format!("failed while waiting for subagent: {err}")),
+                    node_trace,
+                    "wait_error",
+                );
             }
         }
     }
+}
+
+fn finish_trace(
+    result: Result<String, String>,
+    node_trace: Option<NodeTrace>,
+    reason_kind: &str,
+) -> Result<String, String> {
+    if let Some(node_trace) = node_trace {
+        let outcome = if result.is_ok() { "ok" } else { "err" };
+        let output_bytes = result.as_ref().map(String::len).unwrap_or(0);
+        node_trace.finish(outcome, reason_kind, output_bytes);
+    }
+    result
 }
 
 /// Start under an owned process tree before any user code can spawn children.
@@ -717,6 +858,45 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(!blank_args.iter().any(|arg| arg == "--tools"));
+    }
+
+    #[test]
+    fn child_command_with_trace_uses_isolated_session_and_keeps_default_unchanged() {
+        let default_cmd = child_command(Path::new("/usr/bin/rpi"), 8, None, None, None);
+        let default_args: Vec<String> = default_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            default_args,
+            vec!["-p", "--no-session", "--exclude-tools", EXCLUDED_TOOLS]
+        );
+
+        let traced = child_command_with_trace(
+            Path::new("/usr/bin/rpi"),
+            8,
+            None,
+            None,
+            None,
+            Some((Path::new("/data/workspace/.rpi/orchestrator-trace/sessions"), "zerg-1-2")),
+        );
+        let args: Vec<String> = traced
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.contains(&"--no-session".to_string()));
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--session-id",
+                "zerg-1-2",
+                "--session-dir",
+                "/data/workspace/.rpi/orchestrator-trace/sessions",
+                "--exclude-tools",
+                EXCLUDED_TOOLS,
+            ]
+        );
     }
 
     #[test]

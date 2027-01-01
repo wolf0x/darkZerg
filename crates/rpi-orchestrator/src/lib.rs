@@ -27,6 +27,7 @@ mod runtime;
 mod spawn;
 mod stall;
 mod subagent;
+mod trace;
 mod tool_schema;
 
 use runtime::Registration;

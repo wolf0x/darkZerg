@@ -153,6 +153,16 @@ pub(super) fn dispatch_with(
             (id, outcome, verified)
         })
         .collect();
+    // Read-only sidecar: record acceptance results without altering graph state.
+    let verify_trace = crate::trace::Trace::from_env(cwd);
+    for (id, _, verified) in &outcomes {
+        crate::trace::emit_verify(
+            verify_trace.as_ref(),
+            id,
+            verified.is_ok(),
+            verified.as_ref().err().map(String::as_str),
+        );
+    }
     let mut guard = lock_graph_for_wave(registration, params, generation)?;
     let started: std::collections::HashSet<String> =
         outcomes.iter().map(|(id, _, _)| id.clone()).collect();
@@ -340,6 +350,8 @@ pub(super) fn run_wave(
     cwd: Option<&Path>,
 ) -> Vec<(String, Result<String, String>)> {
     let mut out = Vec::with_capacity(ids.len());
+    let trace = crate::trace::Trace::from_env(cwd);
+    let trace_ref = trace.as_ref();
     for chunk in ids.chunks(max_parallel.max(1)) {
         // Cancellation can arrive after dispatch marks the ready set running
         // but before the first chunk starts. Leave these nodes without outcomes
@@ -369,8 +381,11 @@ pub(super) fn run_wave(
                     let notes = resolve_notes_path(node.notes_file.as_deref(), cwd);
                     let task = child_task(&node, notes.as_deref());
                     let role = crate::roles::resolve(node.role.as_deref(), &task);
+                    let node_trace = trace_ref.map(|t| {
+                        crate::trace::TraceContext::new(t, &id, "dispatch", notes.as_deref())
+                    });
                     let handle = scope.spawn(move || {
-                        spawn::run(
+                        spawn::run_with_trace(
                             &role.task,
                             node.max_turns,
                             node.timeout_secs,
@@ -379,6 +394,8 @@ pub(super) fn run_wave(
                             role.tools.as_deref(),
                             &control,
                             cwd,
+                            trace_ref,
+                            node_trace.as_ref(),
                         )
                     });
                     (id, handle)

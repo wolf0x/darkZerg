@@ -174,6 +174,20 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 
 原样固定自上游：`goal` / `goal_complete` / `goal_blocked` / `goal_wait` 工具、`/goal` 命令与 AgentSettled 续跑；`maxTurns`、`maxMinutes`（`/goal time`）、tokens 预算耗尽后暂停并注入通知。编排层预算与子代理级 `RPI_MAX_TURNS_PER_RUN` 相互独立。
 
+### 只读观测埋点（opt-in）
+
+默认关闭：未设置 `RPI_ORCHESTRATOR_TRACE=1` 时，`dispatch` 子代理命令与生产完全一致（仍带 `--no-session`），不创建也不读写任何额外文件，对调度、提示词和前缀缓存零影响。
+
+显式开启后，每个子代理获得独立的 `--session-dir <trace_dir>/sessions` 与唯一 `--session-id`，旁路只读 tail 其 rpi JSONL 会话，并按 ~500ms 采样 `notesFile` 元数据与新增字节，向 `<trace_dir>/orchestrator-trace.jsonl` 追加单行 JSON 事件：
+
+- `node_start` / `node_end`：节点 ID、`max_turns`、`timeout_secs`、耗时、成败原因分类、工具调用与笔记统计汇总；
+- `tool_call`：由 `tool_started` 与 `tool_result` 按 `toolCallId` 配对，含 `tool_name`、`start_ms`、`end_ms`、`duration_ms`、`ok`、`arg_keys`（仅参数键名）；
+- `assistant_turn`：轮次时间戳与回复字节长度；
+- `notes_write`：`ts_ms`、`bytes_delta`、`lines_delta`、`gap_ms`（距上次笔记写入的间隔）、总行数；
+- `node_verified`：节点验收结果与失败分类。
+
+只记录工具名、参数键名、长度、时间戳、计数与结果码，**不记录**任务原文、参数值、笔记内容、模型输出或密钥，避免 flag/token 进入埋点文件。用途是用真机数据校准心跳阈值、工具失败归因和节点深挖止损，而非直接改变调度策略。
+
 ## 环境变量与配置
 
 | 变量 | 镜像默认 | 说明 |
@@ -183,6 +197,8 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `RPI_ORCHESTRATOR_AGENTS_DIR` | `/data/pi/agent/agents` | 角色定义目录 |
 | `RPI_ORCHESTRATOR_GUIDE` | `1` | 向 system prompt 注入 plan/dispatch 编排引导 |
 | `RPI_ORCHESTRATOR_STALL_WAVES` | `3` | 连续无新增 done 的波数阈值，`0` 关闭 |
+| `RPI_ORCHESTRATOR_TRACE` | `0` | `1`/`true`/`on` 开启只读观测埋点（默认关闭，零行为变化） |
+| `RPI_ORCHESTRATOR_TRACE_DIR` | `${RPI_WORKSPACE}/.rpi/orchestrator-trace` | 埋点目录，内含 `orchestrator-trace.jsonl` 与隔离的 `sessions/` |
 | `RPI_MAX_TURNS_PER_RUN` | 由 dispatch 按节点注入 | 子进程轮数硬上限 |
 | `RPI_WORKSPACE` | `/data/workspace` | 服务工作目录（卷） |
 | `RPI_OFFLINE` | `1` | 禁用 rpi 启动时的联网检查（更新检查/技能安装）；不影响模型请求 |
