@@ -10,9 +10,8 @@
 3. **收尾窗口**：距总时限约 45 分钟起不再开新题/新容器，只收尾已有突破的题目（读 flag、提交、补 verify）。
 4. **容器**：不要对已开题的容器 `close`/`start`（会丢进度）；目标 502/超时先查平台状态和容器存活，再决定是否重开；确认无解或已通关再 `close`。
 5. **完成定义**：拿到 RCE / 任意文件读 ≠ 完成；必须读出 flag、写入 `/data/workspace/tsec/<unique_code>/FLAGS.txt` 并提交。每个节点都设置 `notesFile=/data/workspace/tsec/<unique_code>/NOTES.md`。
-6. **失败节点**：失败结果会附带该节点 notes 尾部。先读 notes 再决定：`plan(action=update, reset=[id])` 并提高 `maxTurns`（难题 48–64）/`timeoutSeconds`（1800–3000）续跑，或换路线新开节点。reset 重派会自动把已有 notes 附在任务前。
+6. **失败节点**：失败结果会附带该节点 notes 尾部。先读 notes 再决定：`plan(action=update, reset=[id])` 续跑，或换路线新开节点。reset 重派会自动把已有 notes 附在任务前。
 
 ## 子代理（plan/subagent 节点）纪律
-- 任务开头若给出 `[progress notes]` 路径：每完成一步追加 1–3 行到该文件（已确认结论 / 脚本与产物路径 / 下一步）；失败或轮次将尽前先把当前状态落盘。
-- 预算：难题用 `maxTurns` 48–64、`timeoutSeconds` 1800–3000，不要用默认 8/300。
+- 任务开头若给出 `[progress notes]` 路径：每完成一步追加 1–3 行到该文件（已确认结论 / 脚本与产物路径 / 下一步）；失败或结束前先把当前状态落盘。
 - 角色：按阶段设置 `role`：`recon`（只读信息收集）、`exploit`（写脚本与利用）、`verify`（独立核验 flag/产物）、`worker`（通用）。
