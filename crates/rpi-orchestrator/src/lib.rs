@@ -166,8 +166,8 @@ workflow with `bash`.
 Concurrency and node budgets (plan/dispatch ONLY — unrelated to the `goal` tool;
 never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
 - Keep 6-8 independent nodes in flight whenever the work allows and pass
-  `maxParallel` 6-8 on `dispatch`. Container limits are not subagent limits:
-  several workers can explore different hypotheses against the same target.
+  `maxParallel` 6-8 on `dispatch`. Several workers can explore different
+  hypotheses in parallel instead of waiting for one slow node to finish.
 - Two-phase node budget: scout nodes get `maxTurns` 8-16 and `timeoutSeconds`
   180-300; only after a confirmed lead open a focused exploit node with
   `maxTurns` 48-64 and `timeoutSeconds` 900-2400 (cap 3600). Never let a
