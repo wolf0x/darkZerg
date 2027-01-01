@@ -175,7 +175,7 @@ COPY deploy/profiles/ /data/profiles/
 RUN set -eux; \
     chmod 0755 /etc/s6-overlay/s6-rc.d/rpi-orchestrator/run \
         /etc/s6-overlay/s6-rc.d/zerg-watchdog/run /usr/local/bin/zerg-watchdog \
-        /usr/local/bin/zerg-bootstrap; \
+        /usr/local/bin/zerg-bootstrap /usr/local/bin/zerg-model-gate; \
     mkdir -p /data/sessions /data/workspace; \
     test -f /etc/s6-overlay/s6-rc.d/rpi-orchestrator/type; \
     test -f /etc/s6-overlay/s6-rc.d/user/contents.d/rpi-orchestrator; \
@@ -183,6 +183,7 @@ RUN set -eux; \
     test -f /etc/s6-overlay/s6-rc.d/user/contents.d/zerg-watchdog; \
     test -x /usr/local/bin/zerg-watchdog; \
     test -x /usr/local/bin/zerg-bootstrap; \
+    test -x /usr/local/bin/zerg-model-gate; \
     test -f /data/pi/agent/extensions/librpi_orchestrator.so; \
     test -f /data/pi/agent/extensions/librpi_goal.so; \
     test ! -e /data/pi/agent/models.json; \
@@ -193,6 +194,9 @@ RUN set -eux; \
     test ! -e /data/workspace/tsec_task.md; \
     test -f /data/profiles/tsecbench/BOOT.md; \
     test -f /data/profiles/tsecbench/tsec_task.md; \
+    test -f /data/profiles/tsecbench/tsec_submit.py; \
+    test -f /data/profiles/tsecbench/tsec_verify.py; \
+    test -f /data/profiles/tsecbench/playbooks/apk.md; \
     rpi --version
 
 # 会话与工作区落盘（扩展与 agent 配置随镜像发布，不放进卷）。

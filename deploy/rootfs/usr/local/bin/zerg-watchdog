@@ -21,6 +21,8 @@
 #   ZERG_WATCHDOG_COOLDOWN=300
 #   ZERG_WATCHDOG_RESUME_MSG=... 唤醒消息
 #   ZERG_WATCHDOG_LOG=$ZERG_WORKSPACE/zerg-watchdog.log
+#   ZERG_MODEL_GATE_BIN=/usr/local/bin/zerg-model-gate  模型网关熔断助手
+#   ZERG_MODEL_GATE_FAILS=3       连续传输失败达到该值即视为熔断（交给 run 脚本探测后恢复）
 set -u
 
 ENABLE="${ZERG_WATCHDOG_ENABLE:-1}"
@@ -36,6 +38,8 @@ LOG="${ZERG_WATCHDOG_LOG:-${WORKSPACE}/zerg-watchdog.log}"
 WAKE_FILE="${WORKSPACE}/.rpi/.resume-prompt"
 RESUME_MSG="${ZERG_WATCHDOG_RESUME_MSG:-网络已恢复（watchdog 检测到连通性正常）。请先确认目标当前状态与已有进度（查看 notes / 会话记录），重试刚才因网络失败的操作，继续执行目标直到完成；若目标确实已完成请调用 goal_complete。}"
 BUDGET_RESUME_MSG="${ZERG_WATCHDOG_BUDGET_RESUME_MSG:-上次运行因目标预算耗尽或自动暂停而停止（watchdog 检测到）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行目标直到完成；任务真正完成后才调用 goal_complete。}"
+GATE_BIN="${ZERG_MODEL_GATE_BIN:-/usr/local/bin/zerg-model-gate}"
+GATE_FAILS="${ZERG_MODEL_GATE_FAILS:-3}"
 
 LAST_RESTART=0
 LAST_NOTE=""
@@ -145,6 +149,17 @@ tick() {
         budget_limited* | paused*) wake_msg="$BUDGET_RESUME_MSG" ;;
         *) wake_msg="$RESUME_MSG" ;;
     esac
+
+    # 模型通道熔断中：连续传输失败达到阈值后不要 blind 重启/注入，交给 run 脚本
+    # 退避 + 探测网关后再恢复（见 zerg-model-gate）。
+    if [ "${ZERG_MODEL_GATE:-1}" != "0" ] && [ -x "$GATE_BIN" ]; then
+        gate_fails="$("$GATE_BIN" status "$SESSION_DIR" 2>/dev/null | awk '{print $1}')"
+        case "$gate_fails" in '' | *[!0-9]*) gate_fails=0 ;; esac
+        if [ "$gate_fails" -ge "$GATE_FAILS" ]; then
+            note "model gateway circuit open (${gate_fails} consecutive transport failures): waiting for the run script gate"
+            return 0
+        fi
+    fi
 
     if ! healthy; then
         note "goal='${goal}' but health check failed (${HEALTH_URL:-disabled}): waiting for network"

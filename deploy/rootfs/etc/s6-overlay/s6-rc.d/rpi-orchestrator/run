@@ -38,9 +38,12 @@ if [[ -n "${profile}" ]]; then
     pdir="/data/profiles/${profile}"
     if [[ -d "${pdir}" ]]; then
         echo "[zerg] applying profile '${profile}' from ${pdir}" >&2
-        for f in "${pdir}"/*; do
+        cp -rf "${pdir}"/. "${RPI_WORKSPACE}/"
+        # Profile scripts are invoked as `python3 <name>` but keep them runnable
+        # too; done generically so any profile layout works.
+        for f in "${pdir}"/*.py "${pdir}"/*.sh; do
             [ -f "${f}" ] || continue
-            cp -f "${f}" "${RPI_WORKSPACE}/"
+            chmod +x "${RPI_WORKSPACE}/$(basename "${f}")"
         done
     else
         echo "[zerg] warning: profile directory not found: ${pdir}" >&2
@@ -133,8 +136,10 @@ elif [[ -s "${wake_file}" ]]; then
     use_console=1
     echo "[zerg] injecting watchdog resume prompt (${#auto_msg} bytes)" >&2
 elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
-    # 自动续跑：会话最后的 goal 仍 active / budget_limited / paused，或尚未建立，
+    # 自动续跑：会话最后的 goal 仍 active / waiting / budget_limited / paused，或尚未建立，
     # 但 s6 重启时没有人给它发消息，会一直空等。这里注入续跑/自愈提示，120s 节流避免重启风暴。
+    # 若模型通道连续出现传输失败（默认 ≥3 次），不再按固定节流死撞网关：指数退避等待，
+    # 先用 zerg-model-gate probe 确认网关可达，再注入一次恢复提示（P0 熔断）。
     gstate="$(goal_state "${RPI_CODING_AGENT_SESSION_DIR}" || true)"
     marker="${RPI_WORKSPACE}/.rpi/.last-autoresume"
     now="$(date +%s)"
@@ -142,28 +147,77 @@ elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
     if [[ -f "${marker}" ]]; then
         last="$(cat "${marker}" 2>/dev/null || echo 0)"
     fi
-    if [[ "${gstate}" == active* || "${gstate}" == none || \
+    if [[ "${gstate}" == active* || "${gstate}" == waiting* || "${gstate}" == none || \
           "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
-        # 节流：active/budget_limited/paused 两次注入至少 120s；none（首次启动就被打断）15s。
-        # 未到时间就等够再发（不是直接跳过），否则 s6 重启后 rpi 会进空 TUI 挂死。
-        if [[ "${gstate}" == none ]]; then gap=15; else gap=120; fi
-        remain=$(( gap - (now - last) ))
-        if [[ "${remain}" -gt 0 ]]; then
-            echo "[zerg] auto-resume throttle: sleep ${remain}s before retry" >&2
-            sleep "${remain}"
+        gate_bin="${ZERG_MODEL_GATE_BIN:-/usr/local/bin/zerg-model-gate}"
+        gate_fails=0
+        gate_last_ms=0
+        if [[ "${ZERG_MODEL_GATE:-1}" != "0" && -x "${gate_bin}" ]]; then
+            read -r gate_fails gate_last_ms <<<"$("${gate_bin}" status "${RPI_CODING_AGENT_SESSION_DIR}" 2>/dev/null || echo "0 0")"
         fi
-        mkdir -p "$(dirname "${marker}")"
-        date +%s > "${marker}"
-        if [[ "${gstate}" == none ]]; then
-            auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请查看 /data/workspace 下的任务材料与 AGENTS.md，继续当前任务；若尚未启动 goal，先调用 goal 工具（action=start，不传预算参数）再继续。"
-        elif [[ "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
-            # goal(action="limit") 不接受 0；清除预算必须用 /goal turns 0 等斜杠命令。
-            auto_msg="上次运行因目标预算耗尽或自动暂停而停止（goal=${gstate}）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行当前任务直到完成；任务真正完成后才调用 goal_complete。"
+        case "${gate_fails}" in ''|*[!0-9]*) gate_fails=0 ;; esac
+        gate_last_ms="${gate_last_ms:-0}"
+        case "${gate_last_ms}" in ''|*[!0-9]*) gate_last_ms=0 ;; esac
+        gate_threshold="${ZERG_MODEL_GATE_FAILS:-3}"
+        if [[ "${gate_fails}" -ge "${gate_threshold}" ]]; then
+            gate_cap="${ZERG_MODEL_GATE_MAX:-600}"
+            delay="${ZERG_MODEL_GATE_BASE:-120}"
+            steps=$(( gate_fails - gate_threshold ))
+            [ "${steps}" -gt 6 ] && steps=6
+            i=0
+            while [ "${i}" -lt "${steps}" ] && [ "${delay}" -lt "${gate_cap}" ]; do
+                delay=$(( delay * 2 ))
+                i=$(( i + 1 ))
+            done
+            [ "${delay}" -gt "${gate_cap}" ] && delay="${gate_cap}"
+            last_s=$(( gate_last_ms / 1000 ))
+            wait_s=$(( last_s + delay - now ))
+            if [ "${wait_s}" -gt 0 ]; then
+                echo "[zerg] model-gate: ${gate_fails} consecutive transport failures; sleeping ${wait_s}s (window ${delay}s)" >&2
+                sleep "${wait_s}"
+            fi
+            gate_ok=1
+            while ! "${gate_bin}" probe; do
+                case "$(goal_state "${RPI_CODING_AGENT_SESSION_DIR}" || true)" in
+                    active*|waiting*|none|budget_limited*|paused*) ;;
+                    *)
+                        echo "[zerg] model-gate: goal is no longer active; leaving gate" >&2
+                        gate_ok=0
+                        break
+                        ;;
+                esac
+                echo "[zerg] model-gate: waiting ${delay}s before probing again" >&2
+                sleep "${delay}"
+            done
+            if [ "${gate_ok}" = "1" ]; then
+                mkdir -p "$(dirname "${marker}")"
+                date +%s > "${marker}" 2>/dev/null || true
+                auto_msg="上次运行因模型通道连续 ${gate_fails} 次传输失败而中断。请先核对已有进度（notes / 结果文件 / 会话记录）再继续执行目标；若目标已完成请调用 goal_complete。"
+                use_console=1
+                echo "[zerg] model-gate: gateway reachable after ${gate_fails} transport failures; injecting recovery prompt" >&2
+            fi
         else
-            auto_msg="上次运行中断了（goal 仍为 active）。请先核对已有进度（notes 与会话记录），然后继续执行目标直到完成；若目标已完成请调用 goal_complete。"
+            # 节流：两次注入至少 120s；none（首次启动就被打断）15s。
+            # 未到时间就等够再发（不是直接跳过），否则 s6 重启后 rpi 会进空 TUI 挂死。
+            if [[ "${gstate}" == none ]]; then gap=15; else gap=120; fi
+            remain=$(( gap - (now - last) ))
+            if [[ "${remain}" -gt 0 ]]; then
+                echo "[zerg] auto-resume throttle: sleep ${remain}s before retry" >&2
+                sleep "${remain}"
+            fi
+            mkdir -p "$(dirname "${marker}")"
+            date +%s > "${marker}"
+            if [[ "${gstate}" == none ]]; then
+                auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请查看 /data/workspace 下的任务材料与 AGENTS.md，继续当前任务；若尚未启动 goal，先调用 goal 工具（action=start，不传预算参数）再继续。"
+            elif [[ "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
+                # goal(action="limit") 不接受 0；清除预算必须用 /goal turns 0 等斜杠命令。
+                auto_msg="上次运行因目标预算耗尽或自动暂停而停止（goal=${gstate}）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行当前任务直到完成；任务真正完成后才调用 goal_complete。"
+            else
+                auto_msg="上次运行中断了（goal=${gstate}）。请先核对已有进度（notes 与会话记录），然后继续执行目标直到完成；若目标已完成请调用 goal_complete。"
+            fi
+            use_console=1
+            echo "[zerg] auto-resume: goal=${gstate}; injecting resume prompt" >&2
         fi
-        use_console=1
-        echo "[zerg] auto-resume: goal=${gstate}; injecting resume prompt" >&2
     fi
 fi
 

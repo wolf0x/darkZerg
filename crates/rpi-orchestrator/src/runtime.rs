@@ -82,6 +82,12 @@ extern "C" fn finish(data: *mut c_void) -> i32 {
     if let Some(registration) = get(slot) {
         registration.stop.cancel();
         registration.workers.finish();
+        // Kill children of any in-flight job-backed wave too.
+        if let Ok(mut guard) = registration.graph.lock() {
+            if let Some(job) = guard.take_wave() {
+                job.cancel();
+            }
+        }
         // The host has drained all callbacks for this registration. Retire
         // the slot only after its workers have also exited.
         slots()[slot] = None;

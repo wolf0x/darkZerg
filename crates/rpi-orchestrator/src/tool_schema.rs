@@ -52,7 +52,8 @@ fn parameters(name: &str) -> Value {
         }),
         "dispatch" => {
             json!({"type":"object", "additionalProperties":true, "properties":{
-                "maxParallel":{"type":"integer", "minimum":1, "maximum":16, "default":4, "description":"Concurrent children within this wave, 1..16; default 4. All nodes ready at wave start are attempted, in batches if needed."},
+                "maxParallel":{"type":"integer", "minimum":1, "maximum":16, "default":4, "description":"Concurrent children within this wave, 1..16; default 4. All nodes ready at wave start are started, queued behind at most maxParallel slots and given a slot as soon as one frees."},
+                "waitSecs":{"type":"integer", "minimum":0, "maximum":600, "description":"Bounded wait for this call, 0..600 seconds. With it dispatch returns after at most that many seconds with the nodes finished so far while the rest keep running in the background; each finished node is verified and written to the graph immediately and its slot is reused at once. Omit it to block until the whole wave finishes; a later call while a wave is in flight continues waiting for its remainder. Use the time between polls for other tools (release resources, read state, prepare the next task)."},
                 "acknowledgeStall":{"type":"boolean", "default":false, "description":"Set true to clear a stall pause (after consecutive waves with no newly-done node) and run the next wave. Revise the plan first; plan(action=set) also clears the pause."}
             }})
         }
@@ -64,7 +65,7 @@ pub(super) fn tool_schema(name: &str) -> StableToolSchema {
     let description = match name {
         "subagent" => "Run one bounded task in a fresh rpi subprocess, not the host-managed in-memory delegate_task. No parent conversation is copied; pass scope, file ownership, constraints and acceptance criteria in task. The child shares cwd/files/environment (no isolated worktree or sandbox), so avoid concurrent writes to the same files. Returns bounded output, not proof of task completion; inspect and verify it. Children cannot call subagent/plan/dispatch. Prefer delegate_task for host-managed delegation on the current execution binding, or plan + dispatch for dependency scheduling.",
         "plan" => "Author the session-scoped in-memory execution DAG, NOT plan_mode's read-only design/approval workflow. set replaces nodes; update applies addNodes, removeIds, setDeps, reset in that order and validates atomically; show (default) inspects. Only edit between dispatch waves. Nodes need self-contained tasks and non-overlapping write ownership in the shared workspace. Declare expectFile/verify acceptance checks: only dispatch can mark completion, and exit 0 alone can include a turn-limited incomplete answer. Session switches clear this graph; it is not a durable queue.",
-        "dispatch" => "Execute one ready wave of the current plan using bounded rpi child processes. Call plan(set) first. All pending nodes whose dependencies are done at wave start run in batches up to maxParallel; newly unblocked nodes wait for the next call. Overlapping dispatch/edit calls are rejected. Inspect results and acceptance checks before the next wave; failed dependencies cause skipped nodes, and retries require explicit plan(update, reset). A failed node's summary includes the tail of its notesFile (or default per-node notes), so read it before retrying: resetting the node and dispatching again prepends those notes to the new child's task as continuation context. After consecutive waves with no newly-done node the wave is paused (STALLED notice): revise the plan then call again with acknowledgeStall=true, or replace the plan with plan(action=set). Shared files are not isolated: parallelize only independent work. Returns bounded per-node summaries and the updated graph.",
+        "dispatch" => "Execute one ready wave of the current plan using bounded rpi child processes. Call plan(set) first. All pending nodes whose dependencies are done at wave start are started; at most maxParallel run at once and a freed slot goes to the next queued node immediately. Pass waitSecs (0..600) for a bounded wait: the call returns with the nodes finished so far while the rest keep running in the background, so you can release resources or inspect state between polls and call dispatch again to collect the remainder; omit waitSecs to block until the whole wave finishes. Overlapping dispatch/edit calls are rejected. Inspect results and acceptance checks before the next wave; failed dependencies cause skipped nodes, and retries require explicit plan(update, reset). A failed node's summary includes the tail of its notesFile (or default per-node notes), so read it before retrying: resetting the node and dispatching again prepends those notes to the new child's task as continuation context. After consecutive waves with no newly-done node the wave is paused (STALLED notice): revise the plan then call again with acknowledgeStall=true, or replace the plan with plan(action=set). Shared files are not isolated: parallelize only independent work. Returns bounded per-node summaries and the updated graph.",
         _ => unreachable!("unknown orchestrator tool"),
     };
     crate::kit::schema(name, description, &parameters(name).to_string())
@@ -99,6 +100,11 @@ mod tests {
                 parallel["default"].as_u64()
             ),
             (Some(1), Some(16), Some(4))
+        );
+        let wait = &registered("dispatch")["properties"]["waitSecs"];
+        assert_eq!(
+            (wait["minimum"].as_u64(), wait["maximum"].as_u64()),
+            (Some(0), Some(600))
         );
     }
 

@@ -114,7 +114,7 @@ docker save zerg-kali:latest | gzip -1 > agent.tar.gz   # 约 1.2GB（未压缩 
 
 **启动顺序（通用）**：`ENTRYPOINT ["/init"]`（s6 PID 1）→ `rpi-orchestrator/run` → `zerg-bootstrap` 按环境变量生成 `/data/pi/agent/models.json`（权限 600）→ 若设了 `ZERG_PROFILE`，把 `/data/profiles/<name>` 覆盖进 `/data/workspace` → 无历史会话时把 `ZERG_BOOT_PROMPT` / `ZERG_BOOT_PROMPT_FILE` / `/data/workspace/BOOT.md` 作为首条用户消息交给 `rpi --console --session-id zerg` → 模型读取工作区任务材料并开启 goal。
 
-跑 TSecBench 时在平台环境变量中设 `ZERG_PROFILE=tsecbench`，即可把 `/data/profiles/tsecbench/{BOOT.md,AGENTS.md,tsec_task.md}` 覆盖进工作区（该 profile 的启动提示已禁止在 `goal(action=start)` 上传预算参数）；跑其他比赛时不需要 profile，直接挂载任务文件到 `/data/workspace` 或用 `ZERG_BOOT_PROMPT_FILE` 指定启动提示。容器内无预置任何密钥；TSecBench 的 `tsec_task.md` 从环境变量读 `BENCHMARK_TOKEN` / `BENCHMARK_BASE_URL`。
+跑 TSecBench 时在平台环境变量中设 `ZERG_PROFILE=tsecbench`，即可把 `/data/profiles/tsecbench/` 整棵目录（`BOOT.md`、`AGENTS.md`、`tsec_task.md`、辅助脚本与 `playbooks/` 等子目录）覆盖进工作区（该 profile 的启动提示已禁止在 `goal(action=start)` 上传预算参数）；跑其他比赛时不需要 profile，直接挂载任务文件到 `/data/workspace` 或用 `ZERG_BOOT_PROMPT_FILE` 指定启动提示。容器内无预置任何密钥；TSecBench 的 `tsec_task.md` 从环境变量读 `BENCHMARK_TOKEN` / `BENCHMARK_BASE_URL`。
 
 **交互 / 下达任务：**
 
@@ -138,8 +138,10 @@ docker compose -f deploy/docker-compose.yml exec zerg-ctf \
 - `dispatch`: 一次推进一波（wave）就绪节点，批大小 `maxParallel`（1..16，默认 4）；每个子进程：
   `rpi -p --no-session --exclude-tools subagent,plan,dispatch,delegate_task,ask_user,goal,goal_complete,goal_blocked,goal_wait [--tools <role 白名单>] [--provider .. --model ..]`，
   环境变量 `RPI_MAX_TURNS_PER_RUN=<node.maxTurns>`（1..64，默认 8），墙钟超时（10..3600s，默认 300），取消/超时 kill 整个进程组。
-- **轻量并发优势**：rpi 以 Rust 实现，单个子进程常驻内存很小，6–8 个在飞子代理（`maxParallel` 可达 16）的宿主机内存开销可控；实际并发上限主要来自目标隔离、平台声明的容器并发上限与模型网关吞吐，而非本机内存。这也是比赛 profile 保留 6–8 在飞节点的工程依据。
+- **轻量并发优势**：rpi 以 Rust 实现，单个子进程常驻内存很小，`maxParallel` 上限 16（默认 4）的宿主机内存开销可控；实际并发上限主要来自目标隔离、外部资源槽位与模型网关吞吐，而非本机内存。默认引导语取保守的小波（3–4 节点、`maxParallel` 3–4）以保证主控每波都能回到决策循环；任务需要更大并发时由模型显式传 `maxParallel` 或由 profile 覆盖引导语，代码不做硬限制。
+- **轮询式派发（`waitSecs`）**：`dispatch(waitSecs=N)`（0..600）最多阻塞 N 秒后返回「已结束节点 + 仍在跑节点」的部分结果；子节点在后台继续跑，结束即验收写图、槽位立刻交给下一个排队节点（并发上限由 `maxParallel` 控制，信号量实现，无 chunk 屏障）。下一次 `dispatch`（带或不带 `waitSecs`；不带则等整波结束）继续收取剩余结果；**主代理可在两次轮询之间调用其他工具**（关闭已通关资源、读状态、准备下一题）。取消该工具调用会同时取消在飞子进程；会话切换、注册销毁也会取消在飞波次。不传 `waitSecs` 时保持同步整波语义。
 - **进度笔记与续跑**：节点可声明 `notesFile`（省略时默认 `.rpi/orchestrator-notes/<id>.md`）。dispatch 把该路径写进子代理任务（要求每步追加 1–3 行）；文件已有内容时自动取尾部（≤3000 字节）前置为 `[resume notes]` 续跑上下文；节点失败时把笔记尾部（≤1800 字节）附在失败结果里回传主控。`reset` 同一节点后重派即自动续跑。
+- **结果文件回传与轮数预算**：子代理任务末尾附带 `[result file] <路径>` 指令，写明该节点的 `maxTurns` 预算、约 80% 时停止探索并落盘、结束（成功/阻塞/将耗尽轮数）前必须覆盖写结果文件；`dispatch` 自动读取其尾部（≤1800 字节）并附到节点结果，stdout 为空占位（`[child exited successfully without a final text report]`）时直接替换为结果文件内容。文件名默认 `RESULT.md`，可用 `RPI_ORCHESTRATOR_RESULT_FILE` 改写（仅接受纯文件名，含路径分隔符回退默认）。重试/续跑时已有结果文件尾部（≤1200 字节）以 `[resume result]` 前置到任务，避免重复已被证伪的路径。
 - **逐节点验收**：子进程退出码 0 之后，若声明 `expectFile` 则检查文件存在；若声明 `verify` 则执行命令并要求 exit 0；不满足标记 `failed`。`failed` 的下游传递性 `skipped`。
 - **无进展检测**：ready set 为空但仍有 `pending` 节点 → 返回 `no progress` 错误，不空转。
 - **停滞检测（本项目新增，SDD §4.3 / 阶段二）**：连续 `RPI_ORCHESTRATOR_STALL_WAVES` 波（默认 3，`0` 关闭）没有新增 `done` 节点 → 注入 `STALLED` 通知；后续 `dispatch` 返回错误，直到：
@@ -168,7 +170,16 @@ CTF 角色见 `deploy/rootfs/data/pi/agent/agents/`：`recon`（read, bash）、
 ### zerg-watchdog（网络/进程恢复看门狗）
 
 s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。当**没有 rpi 主进程** + **健康检查通过**（`ZERG_WATCHDOG_HEALTH_URL` 设置了才检查；本地 compose 设为 `GET http://10.0.100.58` 返回 `"status":"ok"`，托管沙箱默认不检查）+ 最新会话最后一个 `goal-state` 的 `active.status == "active"` 时：把唤醒消息写入 `$RPI_WORKSPACE/.rpi/.resume-prompt`，再 `s6-svc -r/-u` 拉起 `rpi-orchestrator`；run 脚本会把该文件作为 `--continue` 会话的首条用户消息传给 rpi。两次重启至少间隔 `ZERG_WATCHDOG_COOLDOWN`（默认 300s）。`ZERG_WATCHDOG_ONCE=1` 可只跑一次巡检（手工验证），`ZERG_WATCHDOG_ENABLE=0` 关闭动作。
-此外 run 脚本在 `--continue` 启动时若发现 goal 仍为 `active` 且没有唤醒消息，会注入一条“继续执行”提示（120s 节流，`ZERG_AUTO_RESUME=0` 关闭），避免 s6 自动重启后无人发消息而空等。
+此外 run 脚本在 `--continue` 启动时若发现 goal 仍为 `active`/`waiting` 且没有唤醒消息，会注入一条“继续执行”提示（120s 节流，`ZERG_AUTO_RESUME=0` 关闭），避免 s6 自动重启后无人发消息而空等。
+
+### 模型通道熔断（`zerg-model-gate`）
+
+`run` 脚本与 watchdog 共用 `/usr/local/bin/zerg-model-gate`：
+
+- `status <session_dir>`：扫描最新会话的 `operation_finished`，输出 `<连续传输失败数> <最后结束时间ms>`（按 `ZERG_MODEL_GATE_PATTERN` 匹配 `transport error` / `error sending request` / DNS / 连接拒绝等）。
+- `probe`：从 `models.json`（或 `MODEL_BASE_URL`）取地址，GET `<baseUrl>/models`；任何 HTTP 应答都算可达，网络错误返回非 0。
+
+连续失败达到 `ZERG_MODEL_GATE_FAILS`（默认 3）时：watchdog 不再重启/写唤醒消息；`run` 脚本按 `120s` 起指数退避（上限 `ZERG_MODEL_GATE_MAX`，默认 600s）从最后一次失败时间起等待，随后循环 `probe`，网关可达才注入一条「上次因模型通道连续 N 次传输失败中断，请先核对进度再继续」的恢复提示；恢复期间若 goal 已不再 active 则退出等待。`ZERG_MODEL_GATE=0` 关闭熔断，回退为旧的固定 120s 节流。探测超时 `ZERG_MODEL_GATE_TIMEOUT`（默认 5s）。
 
 ### rpi-goal
 
@@ -197,6 +208,7 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `RPI_ORCHESTRATOR_AGENTS_DIR` | `/data/pi/agent/agents` | 角色定义目录 |
 | `RPI_ORCHESTRATOR_GUIDE` | `1` | 向 system prompt 注入 plan/dispatch 编排引导 |
 | `RPI_ORCHESTRATOR_STALL_WAVES` | `3` | 连续无新增 done 的波数阈值，`0` 关闭 |
+| `RPI_ORCHESTRATOR_RESULT_FILE` | `RESULT.md` | 节点结果文件名（写在 `notesFile` 同目录；仅纯文件名，非法值回退默认） |
 | `RPI_ORCHESTRATOR_TRACE` | `0` | `1`/`true`/`on` 开启只读观测埋点（默认关闭，零行为变化） |
 | `RPI_ORCHESTRATOR_TRACE_DIR` | `${RPI_WORKSPACE}/.rpi/orchestrator-trace` | 埋点目录，内含 `orchestrator-trace.jsonl` 与隔离的 `sessions/` |
 | `RPI_MAX_TURNS_PER_RUN` | 由 dispatch 按节点注入 | 子进程轮数硬上限 |
@@ -206,12 +218,17 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `MODEL_BASE_URL` | `http://api.deepseek.com.tsecbench.gw/v1` | 模型网关地址（平台网关规则：原域名 + `.tsecbench.gw`，`https`→`http`） |
 | `MODEL_ID` | `deepseek-flash` | 模型 ID（须在平台白名单内） |
 | `MODEL_PROVIDER` | `gateway` | models.json 里的 provider 名 |
-| `ZERG_PROFILE` | 空 | 比赛 profile 名，如 `tsecbench`；设置后把 `/data/profiles/<name>/*` 覆盖进 `/data/workspace` |
+| `ZERG_PROFILE` | 空 | 比赛 profile 名，如 `tsecbench`；设置后把 `/data/profiles/<name>/` 整棵目录（含子目录）覆盖进 `/data/workspace` |
 | `ZERG_BOOT_PROMPT` | 空 | 首条用户消息文本（最高优先级，覆盖 BOOT.md） |
 | `ZERG_BOOT_PROMPT_FILE` | `${RPI_WORKSPACE}/BOOT.md` | 首条用户消息来源文件（可被挂载任务提示覆盖） |
 | `ZERG_AUTOSTART` | `1` | `0` 关闭“首次启动自动发送 BOOT.md 首条消息” |
 | `ZERG_AUTO_RESUME` | `1` | `0` 关闭“--continue 且 goal active 时自动注入续跑提示” |
 | `ZERG_SESSION_ID` | `zerg` | 自动启动使用的会话 ID |
+| `ZERG_AUTO_RESUME` | `1` | `0` 关闭「--continue 且 goal 仍 active/waiting 时自动注入续跑提示」 |
+| `ZERG_MODEL_GATE` | `1` | `0` 关闭模型通道熔断，回退固定节流 |
+| `ZERG_MODEL_GATE_FAILS` | `3` | 连续 transport 失败达到该值即熔断（watchdog 停手，run 脚本退避+探测后恢复） |
+| `ZERG_MODEL_GATE_MAX` | `600` | 熔断退避窗口上限（秒）；`ZERG_MODEL_GATE_BASE` 默认 120 起步 |
+| `ZERG_MODEL_GATE_BIN` | `/usr/local/bin/zerg-model-gate` | 熔断助手路径 |
 | `RPI_EXTRA_ARGS` | 空 | 追加给 `rpi` 的参数（空格分隔，如 `--model gateway/x --console`） |
 | `RPI_BIN` | `/usr/local/bin/rpi` | 仅验收脚本注入哑进程用 |
 | `ZERG_WATCHDOG_ENABLE` | `1` | `0` 关闭看门狗动作（仅空转） |

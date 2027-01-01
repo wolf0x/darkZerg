@@ -27,8 +27,8 @@ mod runtime;
 mod spawn;
 mod stall;
 mod subagent;
-mod trace;
 mod tool_schema;
+mod trace;
 
 use runtime::Registration;
 use serde_json::Value;
@@ -48,6 +48,8 @@ pub(crate) struct GraphState {
     generation: u64,
     /// Consecutive waves without a newly-done node (SDD §4.3 stall guard).
     stall: stall::StallState,
+    /// In-flight job-backed wave (`dispatch(waitSecs=...)` polled across calls).
+    wave: Option<dispatch::WaveJob>,
 }
 
 /// The session id the host attached to this tool call, if any.
@@ -74,6 +76,10 @@ pub(crate) fn lock_graph<'a>(
     let session = session_of(params);
     let mut guard = registration.graph.lock().unwrap_or_else(|p| p.into_inner());
     if guard.session != session {
+        // A wave that belonged to the previous session must not keep running.
+        if let Some(job) = guard.take_wave() {
+            job.cancel();
+        }
         guard.session = session;
         guard.graph = graph::Graph::default();
         guard.advance_generation();
@@ -116,7 +122,6 @@ impl GraphState {
             .any(|node| node.status == graph::Status::Running)
     }
 
-    #[cfg(test)]
     pub(crate) fn graph(&self) -> &graph::Graph {
         &self.graph
     }
@@ -131,6 +136,22 @@ impl GraphState {
 
     pub(crate) fn stall_mut(&mut self) -> &mut stall::StallState {
         &mut self.stall
+    }
+
+    pub(crate) fn wave(&self) -> Option<&dispatch::WaveJob> {
+        self.wave.as_ref()
+    }
+
+    pub(crate) fn wave_mut(&mut self) -> Option<&mut dispatch::WaveJob> {
+        self.wave.as_mut()
+    }
+
+    pub(crate) fn set_wave(&mut self, job: dispatch::WaveJob) {
+        self.wave = Some(job);
+    }
+
+    pub(crate) fn take_wave(&mut self) -> Option<dispatch::WaveJob> {
+        self.wave.take()
     }
 }
 
@@ -166,16 +187,34 @@ workflow with `bash`.
 
 Concurrency and node budgets (plan/dispatch ONLY — unrelated to the `goal` tool;
 never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
-- Keep 6-8 independent nodes in flight whenever the work allows and pass
-  `maxParallel` 6-8 on `dispatch`. Several workers can explore different
-  hypotheses in parallel instead of waiting for one slow node to finish.
-- Two-phase node budget: scout nodes get `maxTurns` 8-16 and `timeoutSeconds`
+- Keep waves small: 3-4 independent nodes in flight and `maxParallel` 3-4, then
+  return to the main loop after each wave to re-check state, release finished
+  resources and pick the next tasks. Several workers can explore different
+  hypotheses in parallel, but a large multi-thousand-second wave locks the
+  parent out of scheduling decisions.
+- `dispatch` accepts `waitSecs` (0-600). With it the call returns after at most
+  that many seconds with the nodes finished so far while the rest keep running
+  in the background; each finished node is verified and written to the graph as
+  it ends and its slot is reused at once. Use the time between polls for other
+  work — release finished resources, read state, prepare the next task — then
+  call `dispatch` again (with `waitSecs`, or without it to wait for the whole
+  wave) until every node is settled. Do not spin: poll at most every 30-60s.
+- Two-phase node budget: scout nodes get `maxTurns` 8-12 and `timeoutSeconds`
   180-300; only after a confirmed lead open a focused exploit node with
-  `maxTurns` 48-64 and `timeoutSeconds` 900-2400 (cap 3600). Never let a
+  `maxTurns` 32-48 and `timeoutSeconds` 600-900 (cap 3600). Never let a
   stalled scout occupy a slot for 15 minutes.
 - Set `role` to match each node's job (`recon`, `exploit`, `verify`, `worker`
   when those definitions exist): the role prompt is prepended and its tool
   allowlist narrows the child.
+
+Shell and tool discipline (a few long calls dominate wall time):
+- Run slow jobs in the background (`cmd > log 2>&1 &`) and check them with one
+  bounded command; do not block inside `sleep` polling loops.
+- Prove a scan or brute force on one target first, then widen; keep each
+  blocking command under ~60-90s and write partial results to a file so a
+  timeout loses nothing.
+- Do not combine writing a large script and running it in one blocking call;
+  write the file, then run it as a separate short call.
 
 Progress notes and continuation:
 - Set `notesFile` on every node, preferably a task-scoped file such as a
@@ -183,10 +222,15 @@ Progress notes and continuation:
   `.rpi/orchestrator-notes/<id>.md`. The child is told to append 1-3 line
   progress notes after each step.
 - A failed node's result includes the tail of its notes file — read it before
-  deciding. To continue work that was cut off, `plan` with action=update and
+  deciding. The child task states its turn budget and asks for a short result
+  file next to its notes (`RPI_ORCHESTRATOR_RESULT_FILE` renames the default
+  `RESULT.md`); `dispatch` returns that file automatically, so a node whose
+  stdout is empty still reports its conclusion and next hypotheses. A child is
+  told to stop exploring at about 80% of its turn budget and write the file
+  first. To continue work that was cut off, `plan` with action=update and
   `reset` that node (optionally raising `maxTurns`), then `dispatch` again:
-  the existing notes are prepended to the retried task, so the retry resumes
-  instead of starting over."#;
+  existing notes and the previous result are prepended to the retried task, so
+  the retry resumes instead of starting over."#;
 
 /// Tri-state read of [`GUIDE_ENV`]: `Some(true)` force on, `Some(false)` force
 /// off, `None` means "decide from the goal state".
