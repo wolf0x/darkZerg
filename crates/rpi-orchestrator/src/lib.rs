@@ -201,7 +201,7 @@ never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
   wave) until every node is settled. Do not spin: poll at most every 30-60s.
 - Two-phase node budget: scout nodes get `maxTurns` 8-12 and `timeoutSeconds`
   180-300; only after a confirmed lead open a focused exploit node with
-  `maxTurns` 32-48 and `timeoutSeconds` 600-900 (cap 3600). Never let a
+  `maxTurns` 48-64 and `timeoutSeconds` 600-900 (cap 3600). Never let a
   stalled scout occupy a slot for 15 minutes.
 - Set `role` to match each node's job (`recon`, `exploit`, `verify`, `worker`
   when those definitions exist): the role prompt is prepended and its tool
