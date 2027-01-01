@@ -258,7 +258,7 @@ python dashboard/server.py        # 或 make dashboard
 
 ## 已知限制
 
-- 容器镜像构建需可访问 crates.io、Debian 与 Kali 源、GitHub（s6-overlay）；构建本机未执行（本机 Docker daemon 未运行），首次请在目标环境验证。
+- 容器镜像构建需可访问 crates.io、Debian 与 Kali 源、GitHub（s6-overlay）；已在本机完成多阶段构建与首启冒烟验证（解压约 2.82GB、`docker save | gzip -1` 约 1.19GB），Kali 官方源偶发 502 时 Dockerfile 会自动回退清华镜像。
 - 无 TTY 时依赖 `script(1)` 为 rpi 提供 pty；`docker stop` 时信号可能经 SIGHUP 到达 `rpi`（由 pty 关闭触发），容器层仍保证 `stop_grace_period` 内退出。有 TTY 场景直接 `exec rpi`，SIGTERM 直达。
 - `rpi-orchestrator` 的图与停滞计数保存在主进程内存；主进程崩溃后从 `--continue` 恢复的会话中重建（模型可在恢复后重新 `plan`）。
 - 子代理与主进程共享 `/data/workspace` 文件系统（非沙箱），并行节点需自行避免写冲突。
