@@ -8,16 +8,19 @@
 
 1. **真相源**：每波开始先 `GET /openapi/v1/challenges`，以 `flag_count - correct_flag_count` 作为唯一进度与价值信号，`container_status` 决定启停；不要凭本地笔记或记忆判断进度。中断、网络恢复或重启后同样先查平台再动作。
 2. **容器层（稀缺槽，上限以平台为准）**：不要预设固定容器数，也不把容器数当成子代理并发上限。并发上限以平台当前声明或 `start` 接口反馈为准：未声明时尽量铺满可并行题目，`start` 返回并发限制错误时按反馈收缩并释放已完成容器。开局前 60 分钟优先 easy/medium；此后按「剩余可得分 ÷ 预计耗时」排序，每 30 分钟重排一次。easy 首败必须重试一次；不要对已开题 `close` 后再 `start`（会丢进度）。
-3. **节点层（6–8 在飞）**：在已开放的题上每波铺 6–8 个互不依赖的节点并传 `maxParallel=8`，每个容器挂 2–3 个**不同假设**的子代理，不等单个慢节点结束才派下一批。rpi 子进程内存开销很小，宿主机资源不是并发瓶颈，不要因担心资源把在飞节点压回 3；上限由目标隔离与 token 吞吐决定。节点产物隔离到 `/data/workspace/tsec/<unique_code>/<node-id>/`，并行节点不得写同一目标文件或同时改同一服务状态。
-4. **两段式节点预算**（仅 `plan`/`dispatch` 节点，与 `goal` 工具无关）：scout 节点 `maxTurns` 8–16 / `timeoutSeconds` 180–300，只负责确认线索；确认后开 exploit 节点 `maxTurns` 48–64 / `timeoutSeconds` 900–2400 拿 flag 并挖余下 flag。scout 5 分钟无进展立即换路，绝不让慢节点占住并发槽。
+3. **节点层（小波滚动，3–4 在飞）**：在已开放的题上每波铺 3–4 个互不依赖的节点并传 `maxParallel=3–4`（与活跃容器数匹配：通常 1 节点/容器，必要时同容器 1–2 个不同假设）。**波次要小**：一波结束（通常 5–10 分钟）主代理必须回到决策循环重读平台、close 通关容器、start 新题、决定续跑，不允许用 6–8 节点 × 2400s 的大波把主代理锁死十几分钟。rpi 子进程内存开销很小，宿主机资源不是并发瓶颈；真正的瓶颈是决策频率与目标隔离。节点产物隔离到 `/data/workspace/tsec/<unique_code>/<node-id>/`，并行节点不得写同一目标文件或同时改同一服务状态。**用 `dispatch(waitSecs=60)` 轮询**：每次调用返回已结束节点与仍在跑的节点；轮询间隙立即处理已通关容器（`close`）、回读平台、`start` 新题，一个节点结束就释放/复用它的槽，不要等整波落定才动作。
+4. **两段式节点预算**（仅 `plan`/`dispatch` 节点，与 `goal` 工具无关）：scout 节点 `maxTurns` 8–12 / `timeoutSeconds` 180–300，只负责确认线索；确认后开 exploit 节点 `maxTurns` 32–48 / `timeoutSeconds` 600–900（不要用 1800–2400 的长预算）。scout 5 分钟无进展立即换路，绝不让慢节点占住并发槽。
 5. **止损与收尾**：首波节点全败且无明确方向，立即取一次 hint（`GET /openapi/v1/challenges/hint?unique_code=...`）并把要点写进后续节点 task，不重复取 hint；已通关题不取 hint。拿到首 flag 且仍有剩余 flag 的题，最多追加**恰好 1 波**不同假设节点深挖；若该波 `correct_flag_count` 零新增、或 `correct_flag_count == flag_count` 已通关、或距总时限约 45 分钟进入收尾窗口，三者任一即 `close` 释放或收尾，不再因「理论上还有 flag」继续占槽。收尾窗口只补提交、读 flag、补 verify，不开新容器。
 
 ## 完成与续跑纪律
 
-- **完成定义**：拿到 RCE / 任意文件读 ≠ 完成；必须读出 flag、写入 `/data/workspace/tsec/<unique_code>/FLAGS.txt` 并提交。每个节点都设置 `notesFile=/data/workspace/tsec/<unique_code>/NOTES.md`。
-- **失败节点**：失败结果会附带该节点 notes 尾部。先读 notes 再决定：`plan(action=update, reset=[id])` 续跑，或换路线新开节点。reset 重派会自动把已有 notes 附在任务前。
+- **完成定义**：拿到 RCE / 任意文件读 ≠ 完成；必须读出 flag、写入 `/data/workspace/tsec/<unique_code>/FLAGS.txt` 并提交。**所有提交必须走** `python3 /data/workspace/tsec_submit.py <unique_code> '<flag>' --evidence '<file:line 或响应原文>'`（脚本校验证据、正确则写 `FLAGS.txt`、错误则写入 `/data/workspace/tsec/<unique_code>/rejected.jsonl`）；禁止绕过脚本直接 POST submit，禁止提交无证据的猜测串。
+- **平台对账（每波结束 + 每波开始）**：`exploit` 节点的 `verify` 字段设置为 `python3 /data/workspace/tsec_verify.py <unique_code> <该波开始时的 correct_flag_count>`，这样 `node_verified` 通过才代表平台确有其 flag，而不是只看本地文件存在。每波结束立即 `GET /openapi/v1/challenges` 核对 `correct_flag_count` 增量，零新增且 notes 无新方向的节点不再续跑。
+- **家族 Playbook**：派发 APK / 移动端 / 客户端逆向节点的 task 中必须写明「先读 `/data/workspace/playbooks/apk.md`」并执行其提交/证据纪律；同族题复用已验证的定位与解密路径，不重复摸索。新家族验证成功后可按同格式新增 `playbooks/<family>.md`。
+- **失败节点与续跑**：失败结果会附带该节点 notes 尾部；节点 task 自带轮数预算（`maxTurns`）与约 80% 时的收口提醒，被截断的节点以 `RESULT.md` 的结论与 next hypothesis 为准。节点结束前必须把结论写入同目录 `RESULT.md`（结果、已提交候选与平台返回、产物路径、≤3 条下一步假设），dispatch 会自动读回，并在重试/续跑时以 `[resume result]` 前置。`plan(action=update, reset=[id])` 续跑前必须满足：notes/RESULT.md 给出明确 next hypothesis、该节点已投入 ≥300s、且同题最多续跑 1 次；reset 重派会自动把已有 notes 与 `rejected.jsonl` 路径附在任务前，不得重复提交已被证伪的候选。
 
 ## 子代理（plan/subagent 节点）纪律
 
-- 任务开头若给出 `[progress notes]` 路径：每完成一步追加 1–3 行到该文件（已确认结论 / 脚本与产物路径 / 下一步）；失败或结束前先把当前状态落盘。
+- 任务开头若给出 `[progress notes]` 路径：每完成一步追加 1–3 行到该文件（已确认结论 / 脚本与产物路径 / 下一步）；失败或结束前先把当前状态落盘，并在同目录写 `RESULT.md`（结论、已提交候选及平台返回、产物路径、≤3 条下一步假设）。
+- 提交只通过 `tsec_submit.py`；`correct:false` 记入 `rejected.jsonl`，下一节点先读它，禁止重复提交同一候选；一题可把多个候选一次性枚举逐一验证，直到命中或证据耗尽。
 - 角色：按阶段设置 `role`：`recon`（只读信息收集）、`exploit`（写脚本与利用）、`verify`（独立核验 flag/产物）、`worker`（通用）。
