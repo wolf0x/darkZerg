@@ -2,10 +2,10 @@
   "providers": {
     "gateway": {
       "api": "openai-completions",
-      "baseUrl": "https://api.example.com/v1",
-      "apiKey": "$RPI_GATEWAY_API_KEY",
+      "baseUrl": "http://api.deepseek.com.tsecbench.gw/v1",
+      "apiKey": "$MODEL_API_KEY",
       "models": [
-        { "id": "your-model-id", "name": "My Gateway Model" }
+        { "id": "deepseek-flash", "name": "deepseek-flash" }
       ]
     }
   }

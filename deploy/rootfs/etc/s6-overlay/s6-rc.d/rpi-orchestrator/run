@@ -1,11 +1,15 @@
 #!/command/with-contenv bash
 # s6 longrun：监督 rpi 主进程（orchestrator）。
 #
-# SDD §5.1 的 run 脚本原样是 `rpi --continue --session-dir /data/sessions -c /data/workspace`。
-# 与 rpi v1.6.0 的实际 CLI 对照后做了两处修正（见 README「与 SDD 的偏差」）：
+# 与 rpi v1.6.0 的 CLI 对照后的要点（见 README「与 SDD 的偏差」）：
 #   1. rpi 的 `-c` 是 `--continue` 的短选项，不是 cwd；工作目录用 `cd` 设置。
 #   2. `--continue` 在会话目录为空时以 “no session matches the most recent session”
 #      退出，会导致新容器启动即崩溃循环；这里仅在存在会话文件时才追加 `--continue`。
+#   3. TSecBench 托管平台要求“镜像启动后自动开始解题”：无历史会话时把
+#      `/data/workspace/tsec_boot.md` 作为首条用户消息交给 `rpi --console --session-id zerg`，
+#      不需要人工输入；`ZERG_AUTOSTART=0` 可关闭。
+#   4. 模型网关配置由 zerg-bootstrap 从环境变量生成 `/data/pi/agent/models.json`
+#      （镜像内不含任何 API key）。
 set -euo pipefail
 
 : "${RPI_CODING_AGENT_DIR:=/data/pi/agent}"
@@ -19,26 +23,142 @@ export RPI_CODING_AGENT_DIR RPI_CODING_AGENT_SESSION_DIR \
 mkdir -p "${RPI_CODING_AGENT_SESSION_DIR}" "${RPI_WORKSPACE}"
 cd "${RPI_WORKSPACE}"
 
+# 模型网关配置：平台用环境变量注入（MODEL_API_KEY / MODEL_BASE_URL / MODEL_ID），
+# 由 bootstrap 生成 /data/pi/agent/models.json；镜像里不预置任何密钥。
+if [[ -x /usr/local/bin/zerg-bootstrap ]]; then
+    /usr/local/bin/zerg-bootstrap || echo "[zerg] bootstrap failed (continuing)" >&2
+fi
+
 args=("--session-dir" "${RPI_CODING_AGENT_SESSION_DIR}")
+resumed=0
 if find "${RPI_CODING_AGENT_SESSION_DIR}" -type f -name '*.jsonl' \
         ! -name '*.progress.jsonl' -print -quit 2>/dev/null | grep -q .; then
     args=("--continue" "${args[@]}")
+    resumed=1
     echo "[zerg] resuming most recent session under ${RPI_CODING_AGENT_SESSION_DIR}" >&2
 else
     echo "[zerg] no previous session; starting a fresh one" >&2
 fi
 
+extra_has_console=0
 # 可选的额外参数（例如 --console / --model ...）；空格分隔，不支持带空格的参数。
 if [[ -n "${RPI_EXTRA_ARGS:-}" ]]; then
     read -r -a extra <<< "${RPI_EXTRA_ARGS}"
+    for tok in "${extra[@]}"; do
+        [[ "${tok}" == "--console" ]] && extra_has_console=1
+    done
     args+=("${extra[@]}")
 fi
 
-echo "[zerg] exec rpi ${args[*]}" >&2
+# 读取会话目录里最新会话的 goal 状态，输出 "<status> <waiting>" 或 "none"/"unknown"。
+goal_state() {
+    local dir="$1" file
+    file="$(find "$dir" -type f -name '*.jsonl' ! -name '*.progress.jsonl' \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+    [ -n "$file" ] || { echo none; return 0; }
+    python3 - "$file" 2>/dev/null <<'PY' || echo unknown
+import json, sys
+last = None
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"goal-state"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            data = rec.get("data") if isinstance(rec, dict) else None
+            if rec.get("customType") == "goal-state" and isinstance(data, dict):
+                last = data
+except OSError:
+    pass
+if not last:
+    print("none")
+    raise SystemExit
+active = last.get("active")
+if not isinstance(active, dict):
+    # 有 goal-state 记录但 active 为空：goal 已 complete/归档，绝不能当作“未开始”去续跑。
+    print("finished")
+    raise SystemExit
+status = str(active.get("status") or "").strip().lower() or "unknown"
+waiting = "yes" if active.get("waiting") else "no"
+print(f"{status} {waiting}")
+PY
+}
+
+use_console=0
+auto_msg=""
+wake_file="${RPI_WORKSPACE}/.rpi/.resume-prompt"
+
+if [[ "${resumed}" = "0" ]]; then
+    # 首次启动自动开始解题：把 tsec_boot.md 全文作为首条用户消息。
+    if [[ "${ZERG_AUTOSTART:-1}" != "0" ]]; then
+        boot="${RPI_WORKSPACE}/tsec_boot.md"
+        if [[ -s "${boot}" ]]; then
+            auto_msg="$(cat "${boot}")"
+        else
+            auto_msg="阅读 /data/workspace/tsec_task.md 并开始执行任务。"
+        fi
+        use_console=1
+        args+=("--session-id" "${ZERG_SESSION_ID:-zerg}")
+        echo "[zerg] autostart: injecting initial prompt (${#auto_msg} bytes)" >&2
+    fi
+elif [[ -s "${wake_file}" ]]; then
+    # 看门狗唤醒消息：zerg-watchdog 在检测到网络恢复且 goal 仍为 active 时写入
+    # ${RPI_WORKSPACE}/.rpi/.resume-prompt；作为本次启动的首条用户消息传给 rpi。
+    auto_msg="$(cat "${wake_file}")"
+    rm -f "${wake_file}"
+    use_console=1
+    echo "[zerg] injecting watchdog resume prompt (${#auto_msg} bytes)" >&2
+elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
+    # 自动续跑：会话最后的 goal 仍 active（如 provider 报错后 waiting）但 s6 重启时
+    # 没有人给它发消息，会一直空等。这里注入一条续跑提示，120s 节流避免重启风暴。
+    gstate="$(goal_state "${RPI_CODING_AGENT_SESSION_DIR}" || true)"
+    marker="${RPI_WORKSPACE}/.rpi/.last-autoresume"
+    now="$(date +%s)"
+    last=0
+    if [[ -f "${marker}" ]]; then
+        last="$(cat "${marker}" 2>/dev/null || echo 0)"
+    fi
+    if [[ "${gstate}" == active* || "${gstate}" == none ]]; then
+        # 节流：active 两次注入至少 120s；none（首次启动就被打断）15s。
+        # 未到时间就等够再发（不是直接跳过），否则 s6 重启后 rpi 会进空 TUI 挂死。
+        if [[ "${gstate}" == none ]]; then gap=15; else gap=120; fi
+        remain=$(( gap - (now - last) ))
+        if [[ "${remain}" -gt 0 ]]; then
+            echo "[zerg] auto-resume throttle: sleep ${remain}s before retry" >&2
+            sleep "${remain}"
+        fi
+        mkdir -p "$(dirname "${marker}")"
+        date +%s > "${marker}"
+        if [[ "${gstate}" == none ]]; then
+            auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请阅读 /data/workspace/tsec_task.md 并继续执行评测任务；若尚未启动 goal，先调用 goal 工具（action=start）再继续。"
+        else
+            auto_msg="上次运行中断了（goal 仍为 active）。请先核对已有进度（notes 与会话记录），然后继续执行目标直到完成；若目标已完成请调用 goal_complete。"
+        fi
+        use_console=1
+        echo "[zerg] auto-resume: goal=${gstate}; injecting resume prompt" >&2
+    fi
+fi
+
+if [[ "${use_console}" == "1" && "${extra_has_console}" != "1" ]]; then
+    args+=("--console")
+fi
+if [[ -n "${auto_msg}" ]]; then
+    args+=("${auto_msg}")
+fi
+
+echo "[zerg] exec rpi (console=${use_console} resumed=${resumed} msg_bytes=${#auto_msg})" >&2
 
 rpi_bin="${RPI_BIN:-/usr/local/bin/rpi}"
 if [[ -t 0 && -t 1 ]]; then
     # 有 TTY：直接 exec，rpi 直接接收 s6 / docker stop 的 SIGTERM（AC-7）。
+    exec "${rpi_bin}" "${args[@]}"
+fi
+
+# --console 是逐行 REPL，不需要 TTY；无 tty 的自动启动走这里，日志直接进 docker logs。
+if [[ "${use_console}" == "1" ]]; then
     exec "${rpi_bin}" "${args[@]}"
 fi
 

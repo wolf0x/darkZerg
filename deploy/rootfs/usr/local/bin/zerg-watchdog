@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# zerg-watchdog —— 网络/进程恢复看门狗（s6 longrun，每 60s 巡检一次）。
+#
+# 触发条件（同时满足）：
+#   1) 没有 rpi 主进程在跑（pgrep -x rpi 为空）；
+#   2) 健康检查通过（默认 GET http://10.0.100.58 返回 `"status": "ok"`；置空关闭）；
+#   3) 最新会话最后一个 goal-state 的 active.status == "active"
+#      （goal 处于运行/等待状态，例如网络中断后 provider 报错进入 waiting）。
+# 动作：写一条唤醒消息到 $ZERG_WORKSPACE/.rpi/.resume-prompt，然后由 s6 启动/重启
+#       rpi-orchestrator（run 脚本把该文件作为首条用户消息传给 rpi，见 run 注释）。
+# 冷却：两次重启至少间隔 ZERG_WATCHDOG_COOLDOWN 秒（默认 300），避免反复重启。
+#
+# 环境变量：
+#   ZERG_WATCHDOG_ENABLE=1       0 关闭（常驻空转，不动作）
+#   ZERG_WATCHDOG_INTERVAL=60    巡检间隔（秒）
+#   ZERG_WATCHDOG_ONCE=0         1 只执行一次巡检后退出（手工验证用）
+#   ZERG_WATCHDOG_HEALTH_URL     健康检查地址；**默认空 = 不检查**（TSecBench 托管沙箱不能访问
+#                                10.0.100.58，只有本地 compose 才显式设 http://10.0.100.58）
+#   ZERG_WATCHDOG_HEALTH_EXPECT='"status"[[:space:]]*:[[:space:]]*"ok"'  响应需匹配的 ERE
+#   ZERG_WATCHDOG_SERVICE=/run/service/rpi-orchestrator
+#   ZERG_WATCHDOG_COOLDOWN=300
+#   ZERG_WATCHDOG_RESUME_MSG=... 唤醒消息
+#   ZERG_WATCHDOG_LOG=$ZERG_WORKSPACE/zerg-watchdog.log
+set -u
+
+ENABLE="${ZERG_WATCHDOG_ENABLE:-1}"
+INTERVAL="${ZERG_WATCHDOG_INTERVAL:-60}"
+ONCE="${ZERG_WATCHDOG_ONCE:-0}"
+WORKSPACE="${ZERG_WORKSPACE:-/data/workspace}"
+SESSION_DIR="${RPI_CODING_AGENT_SESSION_DIR:-/data/sessions}"
+HEALTH_URL="${ZERG_WATCHDOG_HEALTH_URL-}"
+HEALTH_EXPECT="${ZERG_WATCHDOG_HEALTH_EXPECT:-\"status\"[[:space:]]*:[[:space:]]*\"ok\"}"
+SERVICE="${ZERG_WATCHDOG_SERVICE:-/run/service/rpi-orchestrator}"
+COOLDOWN="${ZERG_WATCHDOG_COOLDOWN:-300}"
+LOG="${ZERG_WATCHDOG_LOG:-${WORKSPACE}/zerg-watchdog.log}"
+WAKE_FILE="${WORKSPACE}/.rpi/.resume-prompt"
+RESUME_MSG="${ZERG_WATCHDOG_RESUME_MSG:-网络已恢复（watchdog 检测到连通性正常）。请先确认目标当前状态与已有进度（查看 notes / 会话记录），重试刚才因网络失败的操作，继续执行目标直到完成；若目标确实已完成请调用 goal_complete。}"
+
+LAST_RESTART=0
+LAST_NOTE=""
+
+log() {
+    local line
+    line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') [watchdog] $*"
+    echo "$line" >&2
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+    echo "$line" >>"$LOG" 2>/dev/null || true
+}
+
+# 只在状态变化时记日志，避免每 60s 刷屏。
+note() {
+    [ "$1" = "$LAST_NOTE" ] && return 0
+    LAST_NOTE="$1"
+    log "$1"
+}
+
+rpi_alive() {
+    pgrep -x rpi >/dev/null 2>&1 && return 0
+    pgrep -f '(^|/)rpi( |$)' >/dev/null 2>&1
+}
+
+healthy() {
+    [ -z "$HEALTH_URL" ] && return 0
+    local body
+    body="$(curl -fsS -m 8 --connect-timeout 4 "$HEALTH_URL" 2>/dev/null)" || return 1
+    printf '%s' "$body" | grep -Eq "$HEALTH_EXPECT"
+}
+
+# 输出 "<status> <waiting>"（如 "active yes"）或 "none" / "unknown"。
+goal_state() {
+    local file
+    file="$(find "$SESSION_DIR" -type f -name '*.jsonl' ! -name '*.progress.jsonl' \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+    [ -n "$file" ] || {
+        printf 'none'
+        return 0
+    }
+    python3 - "$file" 2>/dev/null <<'PY' || printf 'unknown'
+import json, sys
+last = None
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"goal-state"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            data = rec.get("data") if isinstance(rec, dict) else None
+            if rec.get("customType") == "goal-state" and isinstance(data, dict):
+                last = data
+except OSError:
+    pass
+if not last:
+    print("none")
+    raise SystemExit
+active = last.get("active")
+if not isinstance(active, dict):
+    print("none")
+    raise SystemExit
+status = str(active.get("status") or "").strip().lower() or "unknown"
+waiting = "yes" if active.get("waiting") else "no"
+print(f"{status} {waiting}")
+PY
+}
+
+s6_svstat() {
+    local bin
+    for bin in "${ZERG_S6_SVSTAT:-}" /command/s6-svstat /package/admin/s6/command/s6-svstat; do
+        [ -n "$bin" ] && [ -x "$bin" ] || continue
+        "$bin" "$SERVICE" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+s6_svc() {
+    local bin
+    for bin in "${ZERG_S6_SVC:-}" /command/s6-svc /package/admin/s6/command/s6-svc; do
+        [ -n "$bin" ] && [ -x "$bin" ] || continue
+        "$bin" "$@" && return 0
+    done
+    return 1
+}
+
+tick() {
+    local now goal sv
+    now="$(date +%s)"
+
+    if rpi_alive; then
+        note "rpi is running"
+        return 0
+    fi
+
+    goal="$(goal_state)"
+    case "$goal" in
+        active* | waiting*) ;;
+        *)
+            note "rpi not running; goal=${goal:-unknown}: nothing to resume"
+            return 0
+            ;;
+    esac
+
+    if ! healthy; then
+        note "goal='${goal}' but health check failed (${HEALTH_URL:-disabled}): waiting for network"
+        return 0
+    fi
+
+    if [ "$LAST_RESTART" -ne 0 ] && [ $((now - LAST_RESTART)) -lt "$COOLDOWN" ]; then
+        note "resume cooldown: ${COOLDOWN}s not elapsed since last restart"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$WAKE_FILE")"
+    printf '%s\n' "$RESUME_MSG" >"$WAKE_FILE" || {
+        log "failed to write wake prompt: $WAKE_FILE"
+        return 1
+    }
+
+    sv="$(s6_svstat 2>/dev/null || true)"
+    if printf '%s' "$sv" | grep -q '^up'; then
+        s6_svc -r "$SERVICE" || true
+        note "goal='${goal}'; wrote wake prompt; restarted ${SERVICE} (service up but rpi absent)"
+    else
+        s6_svc -u "$SERVICE" || true
+        note "goal='${goal}'; wrote wake prompt; started ${SERVICE} (was down: ${sv:-unknown})"
+    fi
+    LAST_RESTART="$now"
+}
+
+if [ "$INTERVAL" -lt 5 ] 2>/dev/null; then
+    INTERVAL=5
+fi
+
+log "starting (interval=${INTERVAL}s health=${HEALTH_URL:-disabled} service=${SERVICE} cooldown=${COOLDOWN}s once=${ONCE})"
+
+if [ "$ENABLE" = "0" ]; then
+    log "disabled via ZERG_WATCHDOG_ENABLE=0"
+    while :; do
+        sleep "$INTERVAL" &
+        wait $! 2>/dev/null || true
+    done
+fi
+
+if [ "$ONCE" = "1" ]; then
+    tick
+    exit 0
+fi
+
+trap 'log "stopping"; exit 0' TERM INT
+while :; do
+    tick
+    sleep "$INTERVAL" &
+    wait $! 2>/dev/null || true
+done

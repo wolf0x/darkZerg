@@ -48,12 +48,19 @@ ARG S6_OVERLAY_VERSION=3.2.3.2
 # seclists 体积约 560 MB（解包后 >1 GB）；官方镜像偶发 502，可用 --build-arg INSTALL_SECLISTS=0 跳过。
 ARG INSTALL_SECLISTS=1
 
+# 瘦身：本镜像要上传 TSecBench 托管平台（.tar.gz 上限 3GB，且上传耗时与体积成正比）。
+# 目标：`docker save | gzip` < 1.8GB，未压缩镜像 < 3GB。因此裁掉了零使用且体积大的包
+# （tshark/libwireshark 130MB、sqlmap 38MB、gdb-multiarch 39MB、golang 83MB、python3-dev 32MB），
+# 并只保留 seclists 的 Web-Content / 常用 Fuzzing / Payloads 子集。
 ENV DEBIAN_FRONTEND=noninteractive \
     RPI_CODING_AGENT_DIR=/data/pi/agent \
     RPI_CODING_AGENT_SESSION_DIR=/data/sessions \
     RPI_ORCHESTRATOR_AGENTS_DIR=/data/pi/agent/agents \
     RPI_ORCHESTRATOR_GUIDE=1 \
-    RPI_ORCHESTRATOR_STALL_WAVES=3
+    RPI_ORCHESTRATOR_STALL_WAVES=3 \
+    RPI_OFFLINE=1 \
+    MODEL_BASE_URL=http://api.deepseek.com.tsecbench.gw/v1 \
+    MODEL_ID=deepseek-flash
 
 # trivy 风格的基础依赖 + s6-overlay 校验与解包。s6-overlay 校验值固定为 v3.2.3.2。
 RUN set -eux; \
@@ -81,27 +88,31 @@ RUN set -eux; \
 # nmap 的二进制带 cap_net_admin 文件能力，而容器默认 capability bounding set
 # 不含 NET_ADMIN，exec 会直接 EPERM；root 自带 NET_RAW 足够做 raw 扫描，故去掉。
 RUN set -eux; \
-    echo "wireshark-common wireshark-common/install-setuid boolean false" | debconf-set-selections; \
+    pkgs="nmap nikto ffuf gobuster dirsearch binwalk libimage-exiftool-perl \
+        steghide foremost gdb radare2 netcat-openbsd socat \
+        python3 jq unzip binutils jadx apktool python3-pip \
+        file xxd bsdextrautils zip wget git tcpdump build-essential \
+        php-cli nodejs ruby apksigner wordlists libcap2-bin"; \
     apt-get update; \
-    apt-get install -y --no-install-recommends \
-        nmap sqlmap nikto ffuf gobuster dirsearch binwalk libimage-exiftool-perl \
-        steghide foremost gdb gdb-multiarch radare2 tshark netcat-openbsd socat \
-        python3 jq unzip binutils jadx apktool python3-pip; \
-    apt-get install -y --no-install-recommends \
-        file xxd bsdextrautils zip wget git tcpdump build-essential python3-dev \
-        php-cli nodejs ruby golang apksigner wordlists; \
+    if ! apt-get install -y --no-install-recommends $pkgs; then \
+        echo "!!! kali mirror failed; switching to tuna mirror and retrying" >&2; \
+        dpkg --configure -a || true; \
+        rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list; \
+        echo "deb https://mirrors.tuna.tsinghua.edu.cn/kali kali-rolling main contrib non-free non-free-firmware" \
+            > /etc/apt/sources.list.d/tuna.list; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends $pkgs; \
+    fi; \
     setcap -r /usr/lib/nmap/nmap; \
     rm -rf /var/lib/apt/lists/*; \
     nmap --version | head -1; \
-    sqlmap --version; \
+    nikto -Version 2>&1 | head -1; \
     jadx --version; \
     r2 -v | head -1; \
-    tshark -v | head -1; \
     file --version | head -1; \
     gcc --version | head -1; \
     node --version; \
-    php --version | head -1; \
-    go version
+    php --version | head -1
 
 # 可选：seclists 大字典（约 560 MB）。官方镜像偶发 502 时自动回落到清华镜像。
 RUN set -eux; \
@@ -115,6 +126,13 @@ RUN set -eux; \
         fi; \
         rm -rf /var/lib/apt/lists/*; \
         test -d /usr/share/seclists/Discovery; \
+        cd /usr/share/seclists; \
+        rm -rf Discovery/DNS Discovery/Infrastructure Discovery/Variables Discovery/SNMP \
+               Discovery/Mainframe Discovery/File-System \
+               Discovery/Web-Content/CMS Discovery/Web-Content/dutch \
+               Fuzzing/User-Agents Passwords Miscellaneous Usernames Ai Pattern-Matching; \
+        test -f Discovery/Web-Content/common.txt; \
+        du -sh /usr/share/seclists; \
     fi
 
 # Python 工具库：密码协议 / Mach-O 解析 / 写 mock 服务 / 前端无头浏览器驱动。
@@ -135,9 +153,15 @@ RUN set -eux; \
         libxt6t64 x11-xkb-utils xfonts-cyrillic xfonts-encodings xfonts-scalable xfonts-utils \
         xserver-common xvfb; \
     rm -rf /var/lib/apt/lists/*; \
-    playwright install chromium; \
+    playwright install --only-shell chromium; \
     python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True, args=["--no-sandbox"]); pg=b.new_page(); pg.set_content("<h1>ok</h1>"); assert pg.inner_text("h1")=="ok"; b.close(); p.stop(); print("playwright chromium ok")'; \
     du -sh /root/.cache/ms-playwright
+
+# 瘦身清理：文档 / man / 非 C locale / pip 缓存。apt lists 已在各层清过。
+RUN set -eux; \
+    rm -rf /usr/share/doc/* /usr/share/man/* /var/cache/apt/* /var/cache/debconf/* /tmp/* /root/.cache/pip; \
+    find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'C*' -exec rm -rf {} +; \
+    du -sh /usr/share/doc /usr/share/man /usr/share/locale 2>/dev/null || true
 
 # rpi 主程序与两个扩展。
 COPY --from=rpi-builder /rpi-out/bin/rpi /usr/local/bin/rpi
@@ -148,12 +172,21 @@ COPY --from=ext-builder /src/target/release/librpi_goal.so /data/pi/agent/extens
 COPY deploy/rootfs/ /
 
 RUN set -eux; \
-    chmod 0755 /etc/s6-overlay/s6-rc.d/rpi-orchestrator/run; \
+    chmod 0755 /etc/s6-overlay/s6-rc.d/rpi-orchestrator/run \
+        /etc/s6-overlay/s6-rc.d/zerg-watchdog/run /usr/local/bin/zerg-watchdog \
+        /usr/local/bin/zerg-bootstrap; \
     mkdir -p /data/sessions /data/workspace; \
     test -f /etc/s6-overlay/s6-rc.d/rpi-orchestrator/type; \
     test -f /etc/s6-overlay/s6-rc.d/user/contents.d/rpi-orchestrator; \
+    test -f /etc/s6-overlay/s6-rc.d/zerg-watchdog/type; \
+    test -f /etc/s6-overlay/s6-rc.d/user/contents.d/zerg-watchdog; \
+    test -x /usr/local/bin/zerg-watchdog; \
+    test -x /usr/local/bin/zerg-bootstrap; \
     test -f /data/pi/agent/extensions/librpi_orchestrator.so; \
     test -f /data/pi/agent/extensions/librpi_goal.so; \
+    test ! -e /data/pi/agent/models.json; \
+    test -f /data/workspace/tsec_task.md; \
+    test -f /data/workspace/tsec_boot.md; \
     rpi --version
 
 # 会话与工作区落盘（扩展与 agent 配置随镜像发布，不放进卷）。

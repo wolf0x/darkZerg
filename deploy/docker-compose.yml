@@ -21,6 +21,19 @@ services:
       RPI_ORCHESTRATOR_AGENTS_DIR: /data/pi/agent/agents
       RPI_ORCHESTRATOR_GUIDE: "1"
       RPI_ORCHESTRATOR_STALL_WAVES: "3"
+      # 看门狗（deploy/rootfs/usr/local/bin/zerg-watchdog）：
+      # 无 rpi 进程 + 健康检查通过 + 最新 goal 仍 active 时，写唤醒消息并重启 rpi-orchestrator。
+      ZERG_WATCHDOG_INTERVAL: "60"
+      # 本地 VPN 模式的健康检查地址（托管沙箱访问不到 10.0.100.58；镜像默认不检查）。
+      # 置空可关闭检查（只看 rpi 进程与 goal 状态）。
+      ZERG_WATCHDOG_HEALTH_URL: "http://10.0.100.58"
+      # ZERG_WATCHDOG_ENABLE: "0"
+      # ZERG_WATCHDOG_COOLDOWN: "300"
+      # 模型（网关）配置：启动时由 zerg-bootstrap 生成 /data/pi/agent/models.json。
+      # 本地直连示例：MODEL_API_KEY、MODEL_BASE_URL=https://api.deepseek.com、MODEL_ID=deepseek-flash
+      # MODEL_API_KEY: ""
+      # MODEL_BASE_URL: ""
+      # MODEL_ID: ""
       # 模型凭据（三选一，见 README）：
       #  1) 在命名卷/绑定挂载里放 /data/pi/agent/models.json + RPI_GATEWAY_API_KEY
       #  2) ANTHROPIC_API_KEY / OPENAI_API_KEY

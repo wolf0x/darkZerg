@@ -7,18 +7,22 @@
 //! next call.
 
 use crate::control::Control;
-use crate::graph::{Graph, Status};
+use crate::graph::{default_notes_file, Graph, Node, Status};
 use crate::kit::{progress, result_with_details, Progress};
 use crate::runtime::Registration;
 use crate::spawn::{self, POLL_SLICE};
 use crate::{lock_graph, lock_graph_for_wave};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_PARALLEL: usize = 4;
 const MAX_PARALLEL_CAP: usize = 16;
 const RESULT_SUMMARY_BYTES: usize = 2_000;
+/// How much of an existing notes file is prepended to a retried node's task.
+const NOTES_PREPEND_BYTES: usize = 3_000;
+/// How much of a failed node's notes file is returned to the parent.
+const NOTES_FAILURE_BYTES: usize = 1_800;
 /// Fallback verification budget when a node somehow has no timeout (never in
 /// practice: `Node::from_value` clamps every node to at least
 /// `MIN_TIMEOUT_SECS`).
@@ -99,6 +103,12 @@ pub(super) fn dispatch_with(
     for id in &ready {
         if let Some(node) = graph.get_mut(id) {
             node.status = Status::Running;
+            // Materialize the notes path now so the snapshot, the child task and
+            // the failure readback all agree on one file even when the node
+            // omitted `notesFile`.
+            if node.notes_file.is_none() {
+                node.notes_file = Some(default_notes_file(&node.id));
+            }
         }
     }
 
@@ -161,6 +171,9 @@ pub(super) fn dispatch_with(
         }
 
         for (id, outcome, verified) in outcomes {
+            let notes = snapshot.get(&id).and_then(|node| {
+                resolve_notes_path(node.notes_file.as_deref(), cwd)
+            });
             if let Some(node) = graph.get_mut(&id) {
                 match (outcome, verified) {
                     (Ok(text), Ok(())) => {
@@ -169,11 +182,19 @@ pub(super) fn dispatch_with(
                     }
                     (Ok(text), Err(reason)) => {
                         node.status = Status::Failed;
-                        node.result = Some(summarize(&format!("{reason}\n---\n{text}")));
+                        let base = summarize(&format!("{reason}\n---\n{text}"));
+                        node.result = Some(format!(
+                            "{base}{}",
+                            failure_notes_block(notes.as_deref())
+                        ));
                     }
                     (Err(error), _) => {
                         node.status = Status::Failed;
-                        node.result = Some(summarize(&error));
+                        let base = summarize(&error);
+                        node.result = Some(format!(
+                            "{base}{}",
+                            failure_notes_block(notes.as_deref())
+                        ));
                     }
                 }
             }
@@ -202,6 +223,109 @@ pub(super) fn dispatch_with(
     }
     details["stall"] = guard.stall().to_details(stall_limit);
     Ok(result_with_details(&text, details))
+}
+
+/// Resolve a node's notes path against the shared cwd.
+fn resolve_notes_path(notes: Option<&str>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let raw = notes?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.unwrap_or_else(|| Path::new(".")).join(path)
+    })
+}
+
+/// Read the last `limit` bytes of a notes file, on a char boundary. Reads only
+/// a bounded window from the end so a pathologically large notes file cannot
+/// be pulled into memory.
+fn read_notes_tail(path: &Path, limit: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if limit == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    // Extra window so the byte cut lands on a char boundary and we can skip a
+    // partial first line.
+    let window = (limit as u64).saturating_mul(4).max(4_096);
+    let start = len.saturating_sub(window);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.take(window).read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let text = if start > 0 {
+        raw.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+    } else {
+        raw.as_ref()
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() <= limit {
+        return Some(text.to_string());
+    }
+    let mut cut = text.len() - limit;
+    while cut < text.len() && !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    Some(format!("…{}", &text[cut..]))
+}
+
+/// Build the task fed to a child: continuation notes (if any) + write
+/// instructions for the notes file + the node's own task.
+fn child_task(node: &Node, notes_abs: Option<&Path>) -> String {
+    let Some(path) = notes_abs else {
+        return node.task.clone();
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = String::new();
+    if let Some(prior) = read_notes_tail(path, NOTES_PREPEND_BYTES) {
+        out.push_str(&format!(
+            "[resume notes] {} already holds progress from an earlier attempt or a sibling node \
+             (it may be stale; verify before trusting). Continue from it instead of starting over:\n\
+             {prior}\n---\n\n",
+            path.display()
+        ));
+    }
+    let shown = path.display();
+    out.push_str(&format!(
+        "[progress notes] Append 1-3 lines to {shown} after each step: confirmed findings, \
+         script/artifact paths, and the next step (for example: echo '...' >> {shown}). When you \
+         are about to fail, time out, or run low on turns, flush your status to that file first — \
+         the parent reads its tail if you fail. Do not paste large logs.\n\n"
+    ));
+    out.push_str(&node.task);
+    out
+}
+
+/// Text appended to a failed node's result: the notes tail, or a marker that
+/// no progress was recorded.
+fn failure_notes_block(notes_abs: Option<&Path>) -> String {
+    let Some(path) = notes_abs else {
+        return String::new();
+    };
+    match read_notes_tail(path, NOTES_FAILURE_BYTES) {
+        Some(notes) => format!(
+            "\n\n--- notes tail: {} ---\n{notes}\n---\nTo continue: plan(update) with \
+             reset=[<node id>] (optionally raise maxTurns) then dispatch again; these notes are \
+             prepended to the retried task automatically.",
+            path.display()
+        ),
+        None => format!(
+            "\n\n[notes] {} is missing or empty: the child recorded no progress. Narrow the task \
+             or raise maxTurns before retrying.",
+            path.display()
+        ),
+    }
 }
 
 /// Run `ids` with at most `max_parallel` children at a time, preserving input
@@ -240,7 +364,11 @@ pub(super) fn run_wave(
                     let control = control.clone();
                     let selection =
                         parent.effective(node.provider.as_deref(), node.model.as_deref());
-                    let role = crate::roles::resolve(node.role.as_deref(), &node.task);
+                    // Notes first (continuation context + write instructions),
+                    // then the role prompt wraps the composed task.
+                    let notes = resolve_notes_path(node.notes_file.as_deref(), cwd);
+                    let task = child_task(&node, notes.as_deref());
+                    let role = crate::roles::resolve(node.role.as_deref(), &task);
                     let handle = scope.spawn(move || {
                         spawn::run(
                             &role.task,
@@ -487,6 +615,124 @@ mod tests {
             "cancel took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    fn temp_notes_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zerg-dispatch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn child_task_prepends_existing_notes_and_injects_write_path() {
+        let dir = temp_notes_dir("child-task");
+        let notes = dir.join("NOTES.md");
+        std::fs::write(&notes, "found RCE via /api; script at rce2.py\n").unwrap();
+        let node = Node::from_value(&serde_json::json!({"id":"n1","task":"solve X"})).unwrap();
+
+        let composed = child_task(&node, Some(&notes));
+        assert!(composed.contains("[resume notes]"), "{composed}");
+        assert!(composed.contains("found RCE via /api"), "{composed}");
+        assert!(composed.contains("[progress notes]"), "{composed}");
+        assert!(composed.ends_with("solve X"), "{composed}");
+
+        // No notes file yet: no resume prefix, but still the write instruction.
+        let fresh = dir.join("fresh.md");
+        let first = child_task(&node, Some(&fresh));
+        assert!(!first.contains("[resume notes]"), "{first}");
+        assert!(first.contains("[progress notes]"), "{first}");
+        assert!(first.contains(&fresh.display().to_string()), "{first}");
+        assert!(first.ends_with("solve X"), "{first}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failure_notes_block_reports_tail_or_missing_marker() {
+        let dir = temp_notes_dir("failure");
+        let notes = dir.join("NOTES.md");
+        assert!(failure_notes_block(Some(&notes)).contains("missing or empty"));
+
+        std::fs::write(&notes, "step1 ok\nstep2 pending\n").unwrap();
+        let block = failure_notes_block(Some(&notes));
+        assert!(block.contains("step2 pending"), "{block}");
+        assert!(block.contains("reset="), "{block}");
+
+        assert_eq!(failure_notes_block(None), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_notes_tail_is_bounded_and_char_safe() {
+        let dir = temp_notes_dir("tail");
+        let notes = dir.join("NOTES.md");
+        std::fs::write(&notes, "あ".repeat(400)).unwrap();
+        let tail = read_notes_tail(&notes, 100).unwrap();
+        assert!(tail.starts_with('…'), "{tail}");
+        assert!(tail.len() <= 100 + '…'.len_utf8());
+        assert!(std::fs::read_to_string(&notes).unwrap().ends_with(tail.trim_start_matches('…')));
+        assert_eq!(read_notes_tail(&dir.join("absent.md"), 100), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_node_result_carries_notes_tail_and_defaults_notes_path() {
+        let dir = temp_notes_dir("failed-result");
+        let notes = dir.join("NOTES.md");
+        std::fs::write(&notes, "line1: got shell\nline2: flag not read yet\n").unwrap();
+        let registration = Registration::default();
+        let control = Control::default();
+        let progress = std::sync::mpsc::channel().0;
+        let set = serde_json::json!({
+            "action": "set",
+            "nodes": [
+                {"id": "n1", "task": "solve", "notesFile": notes.to_string_lossy()},
+                {"id": "n2", "task": "other"}
+            ]
+        });
+        crate::plan::plan(&registration, &set, &control, &progress).unwrap();
+        let wave = serde_json::json!({});
+        dispatch_with(
+            &registration,
+            &wave,
+            &control,
+            &progress,
+            |_graph, ready, _, _, _, _, _| {
+                ready
+                    .iter()
+                    .map(|id| {
+                        if id == "n1" {
+                            (id.clone(), Err("expected file was not produced: FLAGS.txt".into()))
+                        } else {
+                            (id.clone(), Ok("done".into()))
+                        }
+                    })
+                    .collect()
+            },
+        )
+        .unwrap();
+        let state = lock_graph(&registration, &wave);
+        let failed = state.graph().get("n1").unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        let result = failed.result.as_deref().unwrap();
+        assert!(result.contains("expected file was not produced"), "{result}");
+        assert!(result.contains("line2: flag not read yet"), "{result}");
+        assert!(result.contains("reset="), "{result}");
+        let done = state.graph().get("n2").unwrap();
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(
+            done.notes_file.as_deref(),
+            Some(crate::graph::default_notes_file("n2").as_str())
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Regression: a failed acceptance command must report its captured output

@@ -5,6 +5,7 @@
 ```
 ┌──────────────────────── Kali Linux 容器（s6-overlay = PID 1）─────────────────────────┐
 │  /etc/s6-overlay/s6-rc.d/rpi-orchestrator  (longrun, 依赖 base)                          │
+│  /etc/s6-overlay/s6-rc.d/zerg-watchdog     (longrun：无 rpi + 网络恢复 + goal active → 续跑) │
 │        │                                                                               │
 │        ▼                                                                               │
 │  rpi 主进程（RPI_CODING_AGENT_DIR=/data/pi/agent）                                       │
@@ -13,7 +14,7 @@
 │   │     ├── dispatch   推进一波 ready set，逐节点验收，失败传播，停滞检测                │
 │   │     └── subagent   单次委派                                                        │
 │   ├── rpi-goal          (librpi_goal.so)  目标 + 轮数/墙钟/token 预算，超限暂停          │
-│   └── 角色定义 /data/pi/agent/agents/{recon,exploit,verify}.md   tools 白名单 + 提示词  │
+│   └── 角色定义 /data/pi/agent/agents/{recon,exploit,verify,worker}.md  tools 白名单 + 提示词 │
 │        │ dispatch 派生  rpi -p --no-session --exclude-tools ... --tools ...              │
 │        ▼                                                                               │
 │   child rpi 子进程（无编排工具，独立 stdin/stdout，进程组隔离，超时/取消整树 kill）       │
@@ -33,9 +34,11 @@
 │   ├── Dockerfile                    # 多阶段：编译扩展 + rpi-cli → Kali + s6-overlay
 │   ├── docker-compose.yml            # 运行编排（卷、环境变量、安全选项）
 │   └── rootfs/                       # 直接叠加进镜像的配置
-│       ├── etc/s6-overlay/s6-rc.d/{rpi-orchestrator,user}/
+│       ├── etc/s6-overlay/s6-rc.d/{rpi-orchestrator,zerg-watchdog,user}/
+│       ├── usr/local/bin/zerg-watchdog      # 网络/进程恢复看门狗
+│       ├── usr/local/bin/zerg-bootstrap     # 按环境变量生成 models.json（镜像内不存密钥）
 │       └── data/pi/agent/{settings.json, models.json.example, agents/*.md}
-│       └── data/workspace/{AGENTS.md, tools.md, tsec_boot.md}  # 自动加载的工作区须知、工具速查与启动提示
+│       └── data/workspace/{AGENTS.md, tools.md, tsec_boot.md, tsec_task.md}
 ├── dashboard/
 │   ├── server.py                     # 实时看板服务（只读容器内最新会话 jsonl，仅监听 127.0.0.1）
 │   └── index.html                    # 单页看板：推理过程 / 工具调用 / 目标与统计
@@ -76,19 +79,38 @@ docker compose -f deploy/docker-compose.yml build
 > 首次构建需要在容器内 `cargo install rpi-cli`，耗时较长（约数分钟到十几分钟）。
 > 可传 `--build-arg RPI_RUST_IMAGE=...` 指定带 Rust ≥1.101 的镜像，`RPI_VERSION` 指定 rpi 版本。
 
-### 3. 运行
+### 3. 运行（本地）
 
 ```bash
 # 1) 准备模型配置（二选一）
 #    a. 用环境变量：export ANTHROPIC_API_KEY=... / OPENAI_API_KEY=...
-#    b. 网关：cp deploy/rootfs/data/pi/agent/models.json.example 到卷内 /data/pi/agent/models.json
-#       并设置 RPI_GATEWAY_API_KEY
+#    b. 网关：export MODEL_API_KEY=...（可选 MODEL_BASE_URL / MODEL_ID）
+#       启动时 zerg-bootstrap 会按环境变量生成 /data/pi/agent/models.json
 # 2) 起容器
 docker compose -f deploy/docker-compose.yml up -d
 docker compose -f deploy/docker-compose.yml logs -f
 ```
 
-s6 作为 PID 1 拉起 `rpi-orchestrator` 服务（longrun）；`rpi` 崩溃会被自动拉起并 `--continue` 恢复最近会话（首次无会话时自动不带 `--continue`，见「与 SDD 的偏差」）。
+s6 作为 PID 1 拉起 `rpi-orchestrator` 服务（longrun）；`rpi` 崩溃会被自动拉起并 `--continue` 恢复最近会话（首次无会话时**自动**以 `--console` 发送 `/data/workspace/tsec_boot.md` 启动解题，`ZERG_AUTOSTART=0` 可关闭）。
+
+### 4. 上传到 TSecBench 托管平台
+
+平台要求：`.tar` / `.tar.gz` / `.tgz` **最大 3GB**；镜像启动后应自动开始解题；沙箱不能访问公网，模型 API 必须走平台网关（域名后加 `.tsecbench.gw`、协议改 `http`）。
+
+```bash
+docker build -f deploy/Dockerfile -t zerg-kali:latest .
+docker save zerg-kali:latest | gzip -1 > agent.tar.gz   # 约 1.2GB（未压缩 tar 约 2.85GB，均 < 3GB）
+```
+
+平台“环境变量”里只需填**模型**相关变量（`BENCHMARK_TOKEN`、`BENCHMARK_BASE_URL` 由平台自动注入，不要填）：
+
+| 变量 | 说明 |
+|---|---|
+| `MODEL_API_KEY` | 模型网关密钥（也可用 `RPI_GATEWAY_API_KEY`）；不打进镜像 |
+| `MODEL_BASE_URL` | 可选，默认 `http://api.deepseek.com.tsecbench.gw/v1`（原地址 `https://api.deepseek.com/v1` 按网关规则改写） |
+| `MODEL_ID` | 可选，默认 `deepseek-flash`；必须是平台白名单内的模型 |
+
+启动后：`zerg-bootstrap` 生成 `/data/pi/agent/models.json`（权限 600）→ s6 拉起 `rpi --console --session-id zerg "<tsec_boot.md>"` → rpi 自动建立 goal 并开始 `tsec_task.md` 流程。容器内无预置任何密钥；`tsec_task.md` 从环境变量读 `BENCHMARK_TOKEN` / `BENCHMARK_BASE_URL`。
 
 **交互 / 下达任务：**
 
@@ -111,7 +133,8 @@ docker compose -f deploy/docker-compose.yml exec zerg-ctf \
 - `plan`: `set` / `update`（`addNodes`、`removeIds`、`setDeps`、`reset`）/ `show`。校验 ID 唯一、依赖存在、无环；`done` 只能由 `dispatch` 写入。
 - `dispatch`: 一次推进一波（wave）就绪节点，批大小 `maxParallel`（1..16，默认 4）；每个子进程：
   `rpi -p --no-session --exclude-tools subagent,plan,dispatch,delegate_task,ask_user,goal,goal_complete,goal_blocked,goal_wait [--tools <role 白名单>] [--provider .. --model ..]`，
-  环境变量 `RPI_MAX_TURNS_PER_RUN=<node.maxTurns>`（1..32，默认 8），墙钟超时（10..1800s，默认 300），取消/超时 kill 整个进程组。
+  环境变量 `RPI_MAX_TURNS_PER_RUN=<node.maxTurns>`（1..64，默认 8），墙钟超时（10..3600s，默认 300），取消/超时 kill 整个进程组。
+- **进度笔记与续跑**：节点可声明 `notesFile`（省略时默认 `.rpi/orchestrator-notes/<id>.md`）。dispatch 把该路径写进子代理任务（要求每步追加 1–3 行）；文件已有内容时自动取尾部（≤3000 字节）前置为 `[resume notes]` 续跑上下文；节点失败时把笔记尾部（≤1800 字节）附在失败结果里回传主控。`reset` 同一节点后重派即自动续跑。
 - **逐节点验收**：子进程退出码 0 之后，若声明 `expectFile` 则检查文件存在；若声明 `verify` 则执行命令并要求 exit 0；不满足标记 `failed`。`failed` 的下游传递性 `skipped`。
 - **无进展检测**：ready set 为空但仍有 `pending` 节点 → 返回 `no progress` 错误，不空转。
 - **停滞检测（本项目新增，SDD §4.3 / 阶段二）**：连续 `RPI_ORCHESTRATOR_STALL_WAVES` 波（默认 3，`0` 关闭）没有新增 `done` 节点 → 注入 `STALLED` 通知；后续 `dispatch` 返回错误，直到：
@@ -135,7 +158,12 @@ tools: read, bash
 
 节点（或 `subagent` 工具）声明 `role: "recon"` 时：`tools` 列表成为子进程的 `--tools` 白名单（`--exclude-tools` 递归守卫始终生效），Markdown 正文前置到子进程 stdin 的任务之前。角色名无匹配定义时保持上游行为（仅作标签）。
 
-CTF 角色见 `deploy/rootfs/data/pi/agent/agents/`：`recon`（read, bash）、`exploit`（read, bash, edit, write）、`verify`（read, bash）。
+CTF 角色见 `deploy/rootfs/data/pi/agent/agents/`：`recon`（read, bash）、`exploit`（read, bash, edit, write）、`verify`（read, bash）、`worker`（read, bash, edit, write，默认通用角色）。
+
+### zerg-watchdog（网络/进程恢复看门狗）
+
+s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。当**没有 rpi 主进程** + **健康检查通过**（`ZERG_WATCHDOG_HEALTH_URL` 设置了才检查；本地 compose 设为 `GET http://10.0.100.58` 返回 `"status":"ok"`，托管沙箱默认不检查）+ 最新会话最后一个 `goal-state` 的 `active.status == "active"` 时：把唤醒消息写入 `$RPI_WORKSPACE/.rpi/.resume-prompt`，再 `s6-svc -r/-u` 拉起 `rpi-orchestrator`；run 脚本会把该文件作为 `--continue` 会话的首条用户消息传给 rpi。两次重启至少间隔 `ZERG_WATCHDOG_COOLDOWN`（默认 300s）。`ZERG_WATCHDOG_ONCE=1` 可只跑一次巡检（手工验证），`ZERG_WATCHDOG_ENABLE=0` 关闭动作。
+此外 run 脚本在 `--continue` 启动时若发现 goal 仍为 `active` 且没有唤醒消息，会注入一条“继续执行”提示（120s 节流，`ZERG_AUTO_RESUME=0` 关闭），避免 s6 自动重启后无人发消息而空等。
 
 ### rpi-goal
 
@@ -152,8 +180,23 @@ CTF 角色见 `deploy/rootfs/data/pi/agent/agents/`：`recon`（read, bash）、
 | `RPI_ORCHESTRATOR_STALL_WAVES` | `3` | 连续无新增 done 的波数阈值，`0` 关闭 |
 | `RPI_MAX_TURNS_PER_RUN` | 由 dispatch 按节点注入 | 子进程轮数硬上限 |
 | `RPI_WORKSPACE` | `/data/workspace` | 服务工作目录（卷） |
+| `RPI_OFFLINE` | `1` | 禁用 rpi 启动时的联网检查（更新检查/技能安装）；不影响模型请求 |
+| `MODEL_API_KEY` | 无 | 模型网关密钥（或 `RPI_GATEWAY_API_KEY`）；有值时 zerg-bootstrap 生成 models.json |
+| `MODEL_BASE_URL` | `http://api.deepseek.com.tsecbench.gw/v1` | 模型网关地址（平台网关规则：原域名 + `.tsecbench.gw`，`https`→`http`） |
+| `MODEL_ID` | `deepseek-flash` | 模型 ID（须在平台白名单内） |
+| `MODEL_PROVIDER` | `gateway` | models.json 里的 provider 名 |
+| `ZERG_AUTOSTART` | `1` | `0` 关闭“首次启动自动发送 tsec_boot.md 首条消息” |
+| `ZERG_AUTO_RESUME` | `1` | `0` 关闭“--continue 且 goal active 时自动注入续跑提示” |
+| `ZERG_SESSION_ID` | `zerg` | 自动启动使用的会话 ID |
 | `RPI_EXTRA_ARGS` | 空 | 追加给 `rpi` 的参数（空格分隔，如 `--model gateway/x --console`） |
 | `RPI_BIN` | `/usr/local/bin/rpi` | 仅验收脚本注入哑进程用 |
+| `ZERG_WATCHDOG_ENABLE` | `1` | `0` 关闭看门狗动作（仅空转） |
+| `ZERG_WATCHDOG_INTERVAL` | `60` | 看门狗巡检间隔（秒，最小 5） |
+| `ZERG_WATCHDOG_HEALTH_URL` | 空 | 健康检查地址；为空不检查（本地 compose 显式设为 `http://10.0.100.58`） |
+| `ZERG_WATCHDOG_HEALTH_EXPECT` | `"status"... "ok"` | 健康检查响应需匹配的 ERE |
+| `ZERG_WATCHDOG_COOLDOWN` | `300` | 两次自动重启的最小间隔（秒） |
+| `ZERG_WATCHDOG_ONCE` | `0` | `1` 只巡检一次后退出（手工验证） |
+| `ZERG_WATCHDOG_LOG` | `$RPI_WORKSPACE/zerg-watchdog.log` | 看门狗日志 |
 
 扩展加载：`rpi` 启动时自动扫描 `$RPI_CODING_AGENT_DIR/extensions/*.so`，镜像内即 `/data/pi/agent/extensions/{librpi_orchestrator,librpi_goal}.so`。
 
@@ -219,4 +262,4 @@ python dashboard/server.py        # 或 make dashboard
 - 无 TTY 时依赖 `script(1)` 为 rpi 提供 pty；`docker stop` 时信号可能经 SIGHUP 到达 `rpi`（由 pty 关闭触发），容器层仍保证 `stop_grace_period` 内退出。有 TTY 场景直接 `exec rpi`，SIGTERM 直达。
 - `rpi-orchestrator` 的图与停滞计数保存在主进程内存；主进程崩溃后从 `--continue` 恢复的会话中重建（模型可在恢复后重新 `plan`）。
 - 子代理与主进程共享 `/data/workspace` 文件系统（非沙箱），并行节点需自行避免写冲突。
-- 上游固定基线：`pi-rust` v1.6.0、`rpi-plugin-sdk =0.31.0`、`rpi-extension` 提交 `da753ba`（2026-12-31）。本项目对 `rpi-orchestrator` 的改动见 `crates/rpi-orchestrator/src/{stall.rs,roles.rs}` 及 `dispatch.rs` / `plan.rs` / `spawn.rs` / `subagent.rs` 内注释。
+- 上游固定基线：`pi-rust` v1.6.0、`rpi-plugin-sdk =0.31.0`、`rpi-extension` 提交 `da753ba`（2026-12-31）。本项目对 `rpi-orchestrator` 的改动见 `crates/rpi-orchestrator/src/{stall.rs,roles.rs,graph.rs,tool_schema.rs}` 及 `dispatch.rs` / `plan.rs` / `spawn.rs` / `subagent.rs` 内注释。

@@ -1,0 +1,63 @@
+#!/bin/bash
+# zerg-bootstrap —— 按平台环境变量生成 /data/pi/agent/models.json（镜像内不预置任何密钥）。
+#
+# TSecBench 托管沙箱不能访问公网，模型 API 必须经平台网关：
+#   原域名后追加 .tsecbench.gw，协议 https -> http（见平台“接入模型网关”说明）。
+#   例：http://api.deepseek.com.tsecbench.gw/v1
+#
+# 环境变量：
+#   MODEL_API_KEY / RPI_GATEWAY_API_KEY   模型网关密钥（必填；只放环境变量，不进镜像）
+#   MODEL_BASE_URL                        默认 http://api.deepseek.com.tsecbench.gw/v1
+#   MODEL_ID                              默认 deepseek-flash
+#   MODEL_PROVIDER                        默认 gateway
+# 全部未设置且已有 models.json 时保留原文件不动（本地已有的手工配置不被覆盖）。
+set -euo pipefail
+
+AGENT_DIR="${RPI_CODING_AGENT_DIR:-/data/pi/agent}"
+MODELS_FILE="${AGENT_DIR}/models.json"
+KEY="${MODEL_API_KEY:-${RPI_GATEWAY_API_KEY:-}}"
+BASE="${MODEL_BASE_URL:-}"
+MID="${MODEL_ID:-}"
+PROVIDER="${MODEL_PROVIDER:-gateway}"
+
+if [ -z "$KEY$BASE$MID" ]; then
+    if [ -f "$MODELS_FILE" ]; then
+        echo "[bootstrap] keeping existing ${MODELS_FILE}" >&2
+    else
+        echo "[bootstrap] warning: MODEL_API_KEY/MODEL_BASE_URL/MODEL_ID unset and ${MODELS_FILE} missing; rpi will have no model to call" >&2
+    fi
+    exit 0
+fi
+
+if [ -z "$KEY" ]; then
+    echo "[bootstrap] error: MODEL_API_KEY (or RPI_GATEWAY_API_KEY) is empty; cannot write ${MODELS_FILE}" >&2
+    exit 0
+fi
+
+BASE="${BASE:-http://api.deepseek.com.tsecbench.gw/v1}"
+MID="${MID:-deepseek-flash}"
+
+mkdir -p "$AGENT_DIR"
+umask 077
+python3 - "$PROVIDER" "$BASE" "$KEY" "$MID" "$MODELS_FILE" <<'PY'
+import json, os, sys
+
+provider, base, key, mid, path = sys.argv[1:6]
+cfg = {
+    "providers": {
+        provider: {
+            "api": "openai-completions",
+            "baseUrl": base,
+            "apiKey": key,
+            "models": [{"id": mid, "name": mid}],
+        }
+    }
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+chmod 600 "$MODELS_FILE"
+echo "[bootstrap] wrote ${MODELS_FILE} (provider=${PROVIDER} model=${MID} base=${BASE})" >&2

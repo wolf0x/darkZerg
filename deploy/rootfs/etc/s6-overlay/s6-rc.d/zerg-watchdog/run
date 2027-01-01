@@ -1,0 +1,5 @@
+#!/command/with-contenv bash
+# s6 longrun：网络/进程恢复看门狗。脚本本体与全部环境变量说明见
+# /usr/local/bin/zerg-watchdog。不需要时可用 `s6-svc -d /run/service/zerg-watchdog` 停掉，
+# 或设置 ZERG_WATCHDOG_ENABLE=0。
+exec /usr/local/bin/zerg-watchdog

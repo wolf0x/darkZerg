@@ -1,5 +1,8 @@
 # Zerg 工具清单（TSecBench 题型对照）
 
+> **2027-01-01 更新**：为满足 TSecBench 托管平台 `docker save | gzip` ≤ 3GB 限制，镜像做过一轮裁剪（见文末 §8）；下表“已装”清单以 §8 为准。
+
+
 面向容器镜像 `zerg-kali:latest`（Kali rolling）整理：按赛题题型列出**必须安装**的解题工具，以及容器内的实际安装状态。
 安装来源统一固化在 [`deploy/Dockerfile`](deploy/Dockerfile)，本文档只做对照说明。
 
@@ -169,3 +172,14 @@ b.close(); p.stop()'
 ```
 
 全部无 `MISSING`、`pip ok` 且输出 `chromium 161.x ok` 即环境完整。
+
+
+## 8. 托管平台瘦身（2027-01-01）
+
+为把 `docker save | gzip` 压到 3GB 平台上限以内（原镜像 5.63GB 解压 / 2.35GB gzip），按 `TOOLING-USAGE.md` 的零使用统计做了裁剪：
+
+**移除**：`tshark`（依赖 `libwireshark` 130MB）、`sqlmap`、`gdb-multiarch`（保留 `gdb`）、`golang`、`python3-dev`；`seclists` 只保留 `Discovery/Web-Content`（去掉 CMS/dutch）、`Fuzzing`（去掉 User-Agents）、`Payloads`、`Web-Shells`（删 Passwords/Usernames/Miscellaneous/DNS，弱口令改用 `/usr/share/wordlists/rockyou.txt.gz`）；Playwright 只装 `chromium_headless_shell`（`playwright install --only-shell chromium`，省 426MB，headless 用法不变）；清理 `/usr/share/doc`、`/usr/share/man`、非 C locale 与缓存。
+
+**保留**：curl、python3（requests/cryptography/pycryptodome/lief/flask/pyjwt）、ffuf/gobuster/dirsearch、nmap/nikto、binwalk/exiftool/steghide/foremost、jadx/apktool/apksigner、gdb/r2/objdump/readelf、tcpdump/nc/socat/openssl、php-cli/nodejs/ruby、gcc、unzip/zip/tar/git/jq/wget、Playwright headless shell、rockyou。
+
+**替代**：SQL 注入用手写 Python/curl（盲注/报错/宽字节）；pcap 用 tcpdump 抓、python 解析（无 tshark）；Go 题的源码审计用 python/C 复现，不编译 Go。

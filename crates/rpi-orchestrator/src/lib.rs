@@ -161,7 +161,26 @@ For work that has several steps, or steps that can run in parallel, use the
 
 A subagent starts fresh and cannot see this conversation, so each node's `task`
 must contain everything it needs. Prefer this over hand-rolling the whole
-workflow with `bash`."#;
+workflow with `bash`.
+
+Budget and roles:
+- The default `maxTurns=8` / `timeoutSeconds=300` is tiny. Real investigation
+  or exploit nodes usually need `maxTurns` 48-64 and `timeoutSeconds` 900-2400
+  (the cap is 3600).
+- Set `role` to match each node's job (`recon`, `exploit`, `verify`, `worker`
+  when those definitions exist): the role prompt is prepended and its tool
+  allowlist narrows the child.
+
+Progress notes and continuation:
+- Set `notesFile` on every node, preferably a task-scoped file such as a
+  per-task `NOTES.md`; when omitted it defaults to
+  `.rpi/orchestrator-notes/<id>.md`. The child is told to append 1-3 line
+  progress notes after each step.
+- A failed node's result includes the tail of its notes file — read it before
+  deciding. To continue work that was cut off, `plan` with action=update and
+  `reset` that node (optionally raising `maxTurns`), then `dispatch` again:
+  the existing notes are prepended to the retried task, so the retry resumes
+  instead of starting over."#;
 
 /// Tri-state read of [`GUIDE_ENV`]: `Some(true)` force on, `Some(false)` force
 /// off, `None` means "decide from the goal state".

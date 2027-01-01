@@ -7,10 +7,16 @@
 use serde_json::{json, Value};
 
 pub const DEFAULT_MAX_TURNS: u64 = 8;
-pub const MAX_MAX_TURNS: u64 = 32;
+/// Hard ceiling for a node's turn budget. Real CTF nodes often need more than
+/// the old 32-turn cap: a child that hit the cap mid-solve used to leave the
+/// parent with only the failure marker and no progress.
+pub const MAX_MAX_TURNS: u64 = 64;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub const MIN_TIMEOUT_SECS: u64 = 10;
-pub const MAX_TIMEOUT_SECS: u64 = 1800;
+/// Hard ceiling for a node's wall-clock budget. Raised from 1800s: with the
+/// 64-turn cap, measured child turns average ~20-30s, so a full node can need
+/// ~1900s before it reaches the turn cap.
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_MAX_TASK_BYTES: usize = 20_000;
 const MAX_CONFIGURED_TASK_BYTES: usize = 1024 * 1024;
 const MAX_TASK_BYTES_ENV: &str = "RPI_SUBAGENT_MAX_TASK_BYTES";
@@ -65,6 +71,10 @@ pub struct Node {
     pub expect_file: Option<String>,
     /// After the child exits successfully, this shell command must exit 0.
     pub verify: Option<String>,
+    /// Progress-notes file the child appends to. Dispatch injects the path into
+    /// the child's task, prepends existing notes on a retry (continuation), and
+    /// returns the file's tail when the node fails.
+    pub notes_file: Option<String>,
     pub max_turns: u64,
     pub timeout_secs: u64,
     pub status: Status,
@@ -109,6 +119,7 @@ impl Node {
         let model = string_field(value, "model");
         let expect_file = string_field(value, "expectFile");
         let verify = string_field(value, "verify");
+        let notes_file = string_field(value, "notesFile");
         let max_turns = clamp(
             value.get("maxTurns").and_then(Value::as_u64),
             DEFAULT_MAX_TURNS,
@@ -130,6 +141,7 @@ impl Node {
             model,
             expect_file,
             verify,
+            notes_file,
             max_turns,
             timeout_secs,
             status: Status::Pending,
@@ -147,6 +159,7 @@ impl Node {
             "model": self.model,
             "expectFile": self.expect_file,
             "verify": self.verify,
+            "notesFile": self.notes_file,
             "maxTurns": self.max_turns,
             "timeoutSeconds": self.timeout_secs,
             "status": self.status.as_str(),
@@ -335,6 +348,28 @@ impl Node {
     }
 }
 
+/// Default per-node progress-notes path (relative to cwd) used when a node
+/// names no `notesFile`. Keyed by node id only, so a `reset` + re-dispatch of
+/// the same node continues from its earlier notes.
+pub fn default_notes_file(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() || safe == "." || safe == ".." {
+        "node".to_string()
+    } else {
+        safe
+    };
+    format!(".rpi/orchestrator-notes/{safe}.md")
+}
+
 fn clamp(value: Option<u64>, default: u64, min: u64, max: u64) -> u64 {
     value.unwrap_or(default).clamp(min, max)
 }
@@ -425,5 +460,39 @@ mod tests {
         assert_eq!(g.get("b").unwrap().status, Status::Skipped);
         assert_eq!(g.get("c").unwrap().status, Status::Skipped);
         assert!(!g.has_pending());
+    }
+
+    #[test]
+    fn node_reads_and_serializes_notes_file() {
+        let g = graph(json!([
+            {"id": "a", "task": "x", "notesFile": " tsec/bctf2026-28/NOTES.md "},
+            {"id": "b", "task": "y", "notesFile": "   "}
+        ]));
+        assert_eq!(
+            g.get("a").unwrap().notes_file.as_deref(),
+            Some("tsec/bctf2026-28/NOTES.md")
+        );
+        assert_eq!(g.get("b").unwrap().notes_file, None);
+        assert_eq!(
+            g.to_details()["nodes"][0]["notesFile"],
+            "tsec/bctf2026-28/NOTES.md"
+        );
+    }
+
+    #[test]
+    fn default_notes_file_sanitizes_ids() {
+        assert_eq!(
+            default_notes_file("n1"),
+            ".rpi/orchestrator-notes/n1.md"
+        );
+        assert_eq!(
+            default_notes_file("../../etc/passwd"),
+            ".rpi/orchestrator-notes/.._.._etc_passwd.md"
+        );
+        assert_eq!(default_notes_file(".."), ".rpi/orchestrator-notes/node.md");
+        assert_eq!(
+            default_notes_file("bctf2026-28:web"),
+            ".rpi/orchestrator-notes/bctf2026-28_web.md"
+        );
     }
 }
