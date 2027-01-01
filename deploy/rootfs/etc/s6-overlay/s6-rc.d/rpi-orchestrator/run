@@ -133,8 +133,8 @@ elif [[ -s "${wake_file}" ]]; then
     use_console=1
     echo "[zerg] injecting watchdog resume prompt (${#auto_msg} bytes)" >&2
 elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
-    # 自动续跑：会话最后的 goal 仍 active（如 provider 报错后 waiting）但 s6 重启时
-    # 没有人给它发消息，会一直空等。这里注入一条续跑提示，120s 节流避免重启风暴。
+    # 自动续跑：会话最后的 goal 仍 active / budget_limited / paused，或尚未建立，
+    # 但 s6 重启时没有人给它发消息，会一直空等。这里注入续跑/自愈提示，120s 节流避免重启风暴。
     gstate="$(goal_state "${RPI_CODING_AGENT_SESSION_DIR}" || true)"
     marker="${RPI_WORKSPACE}/.rpi/.last-autoresume"
     now="$(date +%s)"
@@ -142,8 +142,9 @@ elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
     if [[ -f "${marker}" ]]; then
         last="$(cat "${marker}" 2>/dev/null || echo 0)"
     fi
-    if [[ "${gstate}" == active* || "${gstate}" == none ]]; then
-        # 节流：active 两次注入至少 120s；none（首次启动就被打断）15s。
+    if [[ "${gstate}" == active* || "${gstate}" == none || \
+          "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
+        # 节流：active/budget_limited/paused 两次注入至少 120s；none（首次启动就被打断）15s。
         # 未到时间就等够再发（不是直接跳过），否则 s6 重启后 rpi 会进空 TUI 挂死。
         if [[ "${gstate}" == none ]]; then gap=15; else gap=120; fi
         remain=$(( gap - (now - last) ))
@@ -155,6 +156,9 @@ elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
         date +%s > "${marker}"
         if [[ "${gstate}" == none ]]; then
             auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请查看 /data/workspace 下的任务材料与 AGENTS.md，继续当前任务；若尚未启动 goal，先调用 goal 工具（action=start，不传预算参数）再继续。"
+        elif [[ "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
+            # goal(action="limit") 不接受 0；清除预算必须用 /goal turns 0 等斜杠命令。
+            auto_msg="上次运行因目标预算耗尽或自动暂停而停止（goal=${gstate}）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行当前任务直到完成；任务真正完成后才调用 goal_complete。"
         else
             auto_msg="上次运行中断了（goal 仍为 active）。请先核对已有进度（notes 与会话记录），然后继续执行目标直到完成；若目标已完成请调用 goal_complete。"
         fi

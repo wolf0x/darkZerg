@@ -163,10 +163,15 @@ A subagent starts fresh and cannot see this conversation, so each node's `task`
 must contain everything it needs. Prefer this over hand-rolling the whole
 workflow with `bash`.
 
-Budget and roles:
-- The default `maxTurns=8` / `timeoutSeconds=300` is tiny. Real investigation
-  or exploit nodes usually need `maxTurns` 48-64 and `timeoutSeconds` 900-2400
-  (the cap is 3600).
+Concurrency and node budgets (plan/dispatch ONLY — unrelated to the `goal` tool;
+never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
+- Keep 6-8 independent nodes in flight whenever the work allows and pass
+  `maxParallel` 6-8 on `dispatch`. Container limits are not subagent limits:
+  several workers can explore different hypotheses against the same target.
+- Two-phase node budget: scout nodes get `maxTurns` 8-16 and `timeoutSeconds`
+  180-300; only after a confirmed lead open a focused exploit node with
+  `maxTurns` 48-64 and `timeoutSeconds` 900-2400 (cap 3600). Never let a
+  stalled scout occupy a slot for 15 minutes.
 - Set `role` to match each node's job (`recon`, `exploit`, `verify`, `worker`
   when those definitions exist): the role prompt is prepended and its tool
   allowlist narrows the child.

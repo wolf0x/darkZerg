@@ -4,8 +4,8 @@
 # 触发条件（同时满足）：
 #   1) 没有 rpi 主进程在跑（pgrep -x rpi 为空）；
 #   2) 健康检查通过（默认 GET http://10.0.100.58 返回 `"status": "ok"`；置空关闭）；
-#   3) 最新会话最后一个 goal-state 的 active.status == "active"
-#      （goal 处于运行/等待状态，例如网络中断后 provider 报错进入 waiting）。
+#   3) 最新会话最后一个 goal-state 的 active.status 为 active / waiting /
+#      budget_limited / paused（后两者注入清除预算并恢复的专用唤醒提示）。
 # 动作：写一条唤醒消息到 $ZERG_WORKSPACE/.rpi/.resume-prompt，然后由 s6 启动/重启
 #       rpi-orchestrator（run 脚本把该文件作为首条用户消息传给 rpi，见 run 注释）。
 # 冷却：两次重启至少间隔 ZERG_WATCHDOG_COOLDOWN 秒（默认 300），避免反复重启。
@@ -35,6 +35,7 @@ COOLDOWN="${ZERG_WATCHDOG_COOLDOWN:-300}"
 LOG="${ZERG_WATCHDOG_LOG:-${WORKSPACE}/zerg-watchdog.log}"
 WAKE_FILE="${WORKSPACE}/.rpi/.resume-prompt"
 RESUME_MSG="${ZERG_WATCHDOG_RESUME_MSG:-网络已恢复（watchdog 检测到连通性正常）。请先确认目标当前状态与已有进度（查看 notes / 会话记录），重试刚才因网络失败的操作，继续执行目标直到完成；若目标确实已完成请调用 goal_complete。}"
+BUDGET_RESUME_MSG="${ZERG_WATCHDOG_BUDGET_RESUME_MSG:-上次运行因目标预算耗尽或自动暂停而停止（watchdog 检测到）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行目标直到完成；任务真正完成后才调用 goal_complete。}"
 
 LAST_RESTART=0
 LAST_NOTE=""
@@ -134,11 +135,15 @@ tick() {
 
     goal="$(goal_state)"
     case "$goal" in
-        active* | waiting*) ;;
+        active* | waiting* | budget_limited* | paused*) ;;
         *)
             note "rpi not running; goal=${goal:-unknown}: nothing to resume"
             return 0
             ;;
+    esac
+    case "$goal" in
+        budget_limited* | paused*) wake_msg="$BUDGET_RESUME_MSG" ;;
+        *) wake_msg="$RESUME_MSG" ;;
     esac
 
     if ! healthy; then
@@ -152,7 +157,7 @@ tick() {
     fi
 
     mkdir -p "$(dirname "$WAKE_FILE")"
-    printf '%s\n' "$RESUME_MSG" >"$WAKE_FILE" || {
+    printf '%s\n' "$wake_msg" >"$WAKE_FILE" || {
         log "failed to write wake prompt: $WAKE_FILE"
         return 1
     }
