@@ -29,8 +29,8 @@
 
 ## 多 session 池化纪律（`zerg-ctl status` 成功时）
 
-- 题级租约与全局槽位由唯一仲裁器 `zerg-controller` 裁决：先 `zerg-ctl claim <session>` 再 `goal` / `plan` / `dispatch`；一个租约对应一个 goal，session 内严格串行。切题必须先 `goal_complete` 或 `goal_blocked`，再 `plan(action=replace)` 清空旧图与在飞波次，最后重新 `claim`。
+- 题级租约与全局槽位由唯一仲裁器 `zerg-controller` 裁决：先 `zerg-ctl claim <session>`，读题后 `zerg-ctl begin <session> <task> <lease> '<前提>' '<假设>'` 拿到 `slot_budget` 与目标骨架，再 `goal(action=start, title=<goal_title>, notes=<goal_notes>)` / `plan` / `dispatch`；一个租约对应一个 goal，session 内严格串行。切题必须先 `goal_complete` 或 `goal_blocked`，再 `plan(action=replace)` 清空旧图与在飞波次，最后重新 `claim`。
 - 分片 ownership：只读写本租约 `notes_dir`（`/data/workspace/tsec/<unique_code>/`）下的文件，不得触碰其他 session 的题目录或租约；在线目标容器仍 ≤3，每容器 1 个写者。
 - 挂果只认平台 judge 确认结果：`tsec_submit.py` 返回 `correct:true` 后才调用 `zerg-ctl complete <session> <task> <lease>`；错误候选写入 `rejected.jsonl`，绝不作为果子挂入状态树。
-- `claim` 返回 `session_busy` 表示本 session 仍有活跃租约（常见于重启恢复）：先续做或 `zerg-ctl release`，不可另领新题。所有 pending 结算完且时间富余时执行 `zerg-ctl scan <session>`；未结果枝按每枝账本止损（次数/退避/累计时长/剪枝原因），`timeout`/`ttl`/`stall` 剪枝不自动重开，只有换过假设才用 `zerg-ctl scan <session> <task> '<新假设>'` 重开并长出新 frontier，`exhausted` 枝永久移出候选；用 `zerg-ctl status` 的 `unfruited` 查看缺果数与已止损原因，不得反复重烧死枝。
+- `claim` 返回 `session_busy` 表示本 session 仍有活跃租约（常见于重启恢复）：若 `awaiting_begin=true` 先补 `begin`，否则续做或 `zerg-ctl release`，不可另领新题。所有 pending 结算完且时间富余时执行 `zerg-ctl scan <session>`；未结果枝按每枝账本止损（次数/退避/累计时长/剪枝原因），`timeout`/`ttl`/`stall` 剪枝不自动重开，只有换过假设才用 `zerg-ctl scan <session> <task> '<新假设>'` 重开并长出新 frontier，`exhausted` 枝永久移出候选；用 `zerg-ctl status` 的 `unfruited` 查看缺果数与已止损原因，不得反复重烧死枝。
 - **收尾窗口（`wind_down`）**：`zerg-ctl status` 的 `wind_down` 是池化模式唯一收尾信号；窗口内 Controller 停止下发新的 online 租约、把租约 TTL 收敛为 `min(1800, remaining_secs - 600)` 并收窄节点预算，保证所有在飞租约在总时限前落盘。主代理只按 `status` 行动，不主动 `claim` 在线题；最后 5–10 分钟仅补提交与 verify。

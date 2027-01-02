@@ -113,6 +113,15 @@ class WorldTree:
         self._bump()
         return fid
 
+    def set_frontier_label(self, gid, label):
+        """Name the open frontier of `gid` once the session states a hypothesis."""
+        for node in self.frontiers.values():
+            if node.get("parent") == gid and node.get("status") == "open":
+                node["label"] = str(label)[:180]
+                self._bump()
+                return True
+        return False
+
     def attach_fruit(self, gid, flag_ref):
         goal = self.goals.get(gid)
         if not goal or goal["status"] != "open":
@@ -262,11 +271,17 @@ class Arbiter:
     def _load_queue(self):
         try:
             with open(QUEUE_FILE, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
+                for raw in fh:
+                    raw = raw.strip()
+                    if not raw:
                         continue
-                    obj = json.loads(line)
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        # A half-written line must not abort the rest of the queue.
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
                     tid = str(obj.get("id") or "").strip()
                     if not tid:
                         continue
@@ -277,6 +292,8 @@ class Arbiter:
                         "flags": max(1, int(obj.get("flags", 1) or 1)),
                         "notes_dir": str(obj.get("notes_dir") or
                                          os.path.join(STATE_DIR, "tasks", tid)),
+                        "target": str(obj.get("target") or "")[:200],
+                        "brief": str(obj.get("brief") or "")[:1200],
                     }
                     if tid not in self.task_by_id:
                         self.tasks.append(task)
@@ -304,6 +321,8 @@ class Arbiter:
                     "online": bool(g.get("online", False)),
                     "flags": flags,
                     "notes_dir": os.path.join(STATE_DIR, "tasks", tid),
+                    "target": "",
+                    "brief": "",
                 }
                 self.tasks.append(task)
                 self.task_by_id[tid] = task
@@ -461,28 +480,97 @@ class Arbiter:
                 "cum_secs": led["cum_secs"], "rev": self.tree.rev,
             })
 
-    def _lease_locked(self, sid, tid, reason="claim", frontier_label=None):
+    def _committed_slots_locked(self):
+        total = 0
+        for resv in self.reserved.values():
+            count = int(resv.get("count") or 0)
+            total += count if count > 0 else int(resv.get("pending") or 0)
+        return total
+
+    def _render_goal(self, sid, tid, lease, task, budget, premise, hypothesis, begun):
+        raw_title = str(task.get("title") or tid).strip()
+        title = ("[%s] %s" % (tid, raw_title)
+                 if raw_title and raw_title != tid else "Solve task %s" % tid)
+        title = title[:200]
+        budget_txt = str(budget) if begun else "(assigned by zerg-ctl begin)"
+        lines = [
+            "task=%s | lease=%s | session=%s | required_flags=%s | slot_budget=%s" % (
+                tid, lease, sid, task.get("flags", 1), budget_txt),
+            "notes_dir=%s | online=%s" % (
+                task.get("notes_dir", ""),
+                "true" if task.get("online") else "false"),
+            "target=%s" % (task.get("target") or
+                           "(none; read the task materials in notes_dir)"),
+        ]
+        if task.get("brief"):
+            lines.append("brief=%s" % str(task["brief"])[:800])
+        lines.append(
+            "done_when=all required_flags are confirmed by the judge/verifier; "
+            "attach each confirmed flag with `zerg-ctl complete %s %s %s <flag_ref>` "
+            "and write RESULT.md under notes_dir before finishing." % (sid, tid, lease))
+        if begun:
+            lines.append("premise=%s" % (premise or "(not provided)"))
+            lines.append("hypothesis=%s" % (hypothesis or "(not provided)"))
+        else:
+            lines.append("premise=<fill via `zerg-ctl begin %s %s %s <premise> <hypothesis>`>"
+                         % (sid, tid, lease))
+            lines.append("hypothesis=<fill via zerg-ctl begin>")
+        return title, "\n".join(lines)
+
+    def _lease_payload(self, sid, tid, lid, rec, task, led, reason=None):
+        resv = self.reserved.get(lid) or {}
+        begun = bool(rec.get("begun"))
+        budget = int(resv.get("count") or 0)
+        title, notes = self._render_goal(
+            sid, tid, lid, task, budget, rec.get("premise") or "",
+            rec.get("hypothesis") or "", begun)
+        out = {
+            "session": sid, "task": tid, "title": task.get("title") or tid,
+            "lease": lid, "goal": self.tree.lease_to_goal.get(lid),
+            "online": bool(task.get("online")), "total_flags": task.get("flags", 1),
+            "notes_dir": task.get("notes_dir", ""),
+            "target": task.get("target") or "", "brief": task.get("brief") or "",
+            "attempts": int(led.get("attempts") or 0),
+            "begun": begun, "slot_budget": budget if begun else 0,
+            "awaiting_begin": not begun, "goal_title": title,
+        }
+        out["goal_notes" if begun else "goal_notes_template"] = notes
+        if reason:
+            out.update({"done": False, "wait": True, "reason": reason})
+        else:
+            out["ok"] = True
+        return out
+
+    def _lease_locked(self, sid, tid, reason="claim", frontier_label=None,
+                      begun=False, premise="", hypothesis=""):
         task = self.task_by_id[tid]
         self.leases_seq += 1
         lid = self.leases_seq
         now = now_ms()
         self.state[tid] = "leased"
-        self.leases[lid] = {"task": tid, "session": sid, "t": now}
         led = self._ledger_for(tid)
         led["attempts"] = int(led.get("attempts") or 0) + 1
         led["start_t"] = now
-        if frontier_label:
-            label = str(frontier_label)[:180]
+        hyp = str(hypothesis or "").strip()[:180]
+        if hyp:
             hyps = list(led.get("hypotheses") or [])
-            hyps.append(label)
+            hyps.append(hyp)
             led["hypotheses"] = hyps[-16:]
-            led["last_hypothesis"] = label
+            led["last_hypothesis"] = hyp
         remaining_sessions = max(1, EXPECTED_SESSIONS - len(self.reserved))
-        budget = (CAP - self.used_slots_locked()) // remaining_sessions
+        budget = (CAP - self._committed_slots_locked()) // remaining_sessions
         budget = max(0, min(MAX_PER_SESSION, budget))
-        self.reserved[lid] = {"session": sid, "count": budget, "t": now}
+        rec = {"task": tid, "session": sid, "t": now}
+        if begun:
+            rec["begun"] = True
+            rec["premise"] = str(premise or "").strip()[:400]
+            rec["hypothesis"] = hyp
+        self.leases[lid] = rec
+        self.reserved[lid] = {"session": sid, "count": budget if begun else 0,
+                              "pending": budget, "t": now}
         gid = self.tree.grow_goal(sid, tid, task["flags"], task["online"], lid, reason)
-        fid = self.tree.grow_frontier(gid, frontier_label or ("%s:%s" % (tid, reason)))
+        fid = self.tree.grow_frontier(
+            gid, frontier_label or ("%s:%s" % (tid, reason)))
         self.emit_locked({
             "type": "lease_claim", "session": sid, "task": tid, "lease": lid,
             "online": task["online"], "total_flags": task["flags"],
@@ -492,12 +580,62 @@ class Arbiter:
             "type": "tree_grow", "session": sid, "goal": gid, "frontier": fid,
             "reason": reason, "rev": self.tree.rev,
         })
-        return {
-            "ok": True, "session": sid, "task": tid, "title": task["title"], "lease": lid,
-            "goal": gid, "online": task["online"], "total_flags": task["flags"],
-            "notes_dir": task["notes_dir"], "slot_budget": budget,
-            "attempts": led["attempts"],
-        }
+        return self._lease_payload(sid, tid, lid, rec, task, led)
+
+    def begin(self, sid, tid, lease, premise="", hypothesis=""):
+        """Second lease phase: state what the task is and the first hypothesis.
+
+        A lease carries no slot budget until `begin` accepts a non-empty
+        premise and a hypothesis not already recorded in the task ledger.
+        Retrying the same hypothesis on the same lease is idempotent.
+        """
+        with self.lock:
+            rec = self.leases.get(lease)
+            if not rec or rec["task"] != tid or rec["session"] != sid:
+                return {"ok": False, "error": "invalid_lease"}
+            premise = str(premise or "").strip()[:400]
+            hyp = str(hypothesis or "").strip()[:180]
+            if not premise:
+                return {"ok": False, "error": "premise_required"}
+            if len(hyp) < 3:
+                return {"ok": False, "error": "hypothesis_required"}
+            led = self._ledger_for(tid)
+            hyps = [str(x) for x in (led.get("hypotheses") or [])]
+            task = self.task_by_id.get(tid, {})
+            if rec.get("begun") and str(rec.get("hypothesis") or "") == hyp:
+                rec["premise"] = premise
+                self._persist_locked()
+                out = self._lease_payload(sid, tid, lease, rec, task, led)
+                out["idempotent"] = True
+                return out
+            if any(h.lower() == hyp.lower() for h in hyps):
+                return {"ok": False, "error": "duplicate_hypothesis",
+                        "hypotheses": hyps[-16:]}
+            if not rec.get("begun"):
+                free = max(0, CAP - self.used_slots_locked())
+                resv = self.reserved.setdefault(
+                    lease, {"session": sid, "count": 0, "pending": 0, "t": now_ms()})
+                pending = int(resv.get("pending") or 0)
+                budget = min(pending, free) if pending > 0 else free
+                if budget <= 0:
+                    return {"ok": False, "error": "slots_full", "retry": True}
+                resv["count"] = budget
+                rec["begun"] = True
+            rec["premise"] = premise
+            rec["hypothesis"] = hyp
+            hyps.append(hyp)
+            led["hypotheses"] = hyps[-16:]
+            led["last_hypothesis"] = hyp
+            gid = self.tree.lease_to_goal.get(lease)
+            if gid:
+                self.tree.set_frontier_label(gid, hyp)
+            budget = int((self.reserved.get(lease) or {}).get("count") or 0)
+            self.emit_locked({
+                "type": "goal_begin", "session": sid, "task": tid, "lease": lease,
+                "goal": gid, "premise": premise, "hypothesis": hyp,
+                "slot_budget": budget, "rev": self.tree.rev,
+            })
+            return self._lease_payload(sid, tid, lease, rec, task, led)
 
     def claim(self, sid):
         self._load_queue()
@@ -507,12 +645,10 @@ class Arbiter:
             if busy:
                 lid, rec = busy[0]
                 task = self.task_by_id.get(rec["task"], {})
-                return {"done": False, "wait": True, "reason": "session_busy",
-                        "lease": lid, "task": rec["task"],
-                        "total_flags": task.get("flags", 1),
-                        "notes_dir": task.get("notes_dir", ""),
-                        "goal": self.tree.lease_to_goal.get(lid)}
-            if self.used_slots_locked() >= CAP:
+                led = self._ledger_for(rec["task"])
+                return self._lease_payload(
+                    sid, rec["task"], lid, rec, task, led, reason="session_busy")
+            if self._committed_slots_locked() >= CAP:
                 return {"done": False, "wait": True, "reason": "slots_full"}
             down = self.wind_down()
             if down and (self.leases or not any(
@@ -521,7 +657,7 @@ class Arbiter:
                 return {"done": False, "wait": True, "reason": "wind_down",
                         "remaining_secs": self.remaining_secs(),
                         "effective_lease_ttl": self.effective_ttl()}
-            free = CAP - self.used_slots_locked()
+            free = CAP - self._committed_slots_locked()
             online = self.online_used_locked()
             for task in self.tasks:
                 tid = task["id"]
@@ -616,7 +752,7 @@ class Arbiter:
             if last_t and now_ms() - last_t < backoff * 1000:
                 return {"ok": False, "reason": "backoff", "task": tid,
                         "backoff_secs": backoff}
-            if self.used_slots_locked() >= CAP:
+            if self._committed_slots_locked() >= CAP:
                 return {"done": False, "wait": True, "reason": "slots_full"}
             down = self.wind_down()
             task = self.task_by_id[tid]
@@ -629,7 +765,9 @@ class Arbiter:
                 "hypothesis": hyp, "mode": "new_hypothesis",
                 "missing_flags": missing, "rev": self.tree.rev,
             })
-            return self._lease_locked(sid, tid, reason="hypothesis", frontier_label=hyp)
+            return self._lease_locked(sid, tid, reason="hypothesis",
+                                      frontier_label=hyp, begun=True,
+                                      hypothesis=hyp)
 
     def complete(self, sid, tid, lease, flag_ref=""):
         with self.lock:
@@ -647,6 +785,8 @@ class Arbiter:
             self.emit_locked({
                 "type": "fruit_attach", "session": sid, "goal": gid,
                 "fruit": fid, "task": tid, "flag_ref": ref,
+                "begun": bool(rec.get("begun")),
+                "hypothesis": rec.get("hypothesis") or "",
                 "count": count, "total": total, "rev": self.tree.rev,
             })
             if full:
@@ -678,6 +818,9 @@ class Arbiter:
                 "cap": CAP, "slots": self.used_slots_locked(),
                 "max_online": MAX_ONLINE, "online": self.online_used_locked(),
                 "leases": len(self.leases), "rev": self.tree.rev,
+                "awaiting_begin": sum(
+                    1 for lid, rec in self.leases.items()
+                    if not rec.get("begun")),
                 "states": dict(self.state), "rescans": self.rescans,
                 "goals": len(self.tree.goals), "fruits": len(self.tree.fruits),
                 "pruned": sum(1 for g in self.tree.goals.values()
@@ -762,6 +905,11 @@ def serve():
                 self._send(outer.complete(
                     payload.get("session", ""), payload.get("task", ""),
                     int(payload.get("lease") or 0), payload.get("flag_ref", "")))
+            elif path == "/begin":
+                self._send(outer.begin(
+                    payload.get("session", ""), payload.get("task", ""),
+                    int(payload.get("lease") or 0),
+                    payload.get("premise", ""), payload.get("hypothesis", "")))
             elif path == "/release":
                 self._send(outer.release(
                     payload.get("session", ""), payload.get("task", ""),

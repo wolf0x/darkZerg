@@ -274,8 +274,18 @@ ZERG_CONTROLLER_ENABLE=0, ignore this section and work as a standalone
 session):
 - This run is one of several independent sessions sharing one arbiter. Do not
   choose tasks yourself: call `zerg-ctl claim <session>` first. A claim returns
-  a task lease, `notes_dir`, `total_flags` and `slot_budget`.
-- On a lease: call `goal(action=start, title=...)`, then `plan(action=set)` and
+  a task lease, `notes_dir`, `total_flags`, `target`/`brief` when provided, and
+  `awaiting_begin: true` with `slot_budget: 0`.
+- Read the task first: use `brief`/`target` and the materials in `notes_dir`,
+  then state what the task is and the first concrete hypothesis:
+  `zerg-ctl begin <session> <task> <lease> '<premise>' '<hypothesis>'`. Only
+  `begin` releases `slot_budget` and returns the goal skeleton (`goal_title`,
+  `goal_notes`). Do not start `plan`/`dispatch` before `begin` succeeds;
+  retrying the same hypothesis on the same lease is idempotent, while a
+  hypothesis already recorded for that task is rejected
+  (`duplicate_hypothesis`) so a reopen must propose something new.
+- On a begun lease: call `goal(action=start, title=<goal_title>,
+  notes=<goal_notes>)`, then `plan(action=set)` and
   `dispatch(maxParallel=<slot_budget>, waitSecs=60)`. Keep every node's
   `notesFile` and result file inside the lease's `notes_dir`; never write to
   another session's lease or directory.
@@ -288,9 +298,11 @@ session):
 - On timeout or stalemate: call `zerg-ctl release <session> <task> <lease>
   timeout`, then `goal_blocked`, then `plan(action=replace)` and claim the next
   task. `claim` can return `session_busy` with your existing lease after a
-  restart: resume or release that lease before claiming anything new.
+  restart: resume or release that lease before claiming anything new; if the
+  busy response has `awaiting_begin: true`, call `begin` for that lease first.
 - When all pending tasks are settled and time remains, `zerg-ctl scan <session>`
-  reopens an unfruited branch; grow a new frontier with a different hypothesis.
+  reopens an unfruited branch; grow a new frontier with a different hypothesis
+  (`zerg-ctl scan <session> <task> '<new hypothesis>'`).
 - The arbiter alone holds global slots, online limits and the revisioned tree.
   Never write shared pool state directly from a session."#;
 
@@ -469,6 +481,7 @@ mod tests {
     #[test]
     fn guide_includes_pooled_session_protocol() {
         assert!(GUIDE_SECTION.contains("zerg-ctl claim <session>"));
+        assert!(GUIDE_SECTION.contains("zerg-ctl begin"));
         assert!(GUIDE_SECTION.contains("zerg-ctl complete"));
         assert!(GUIDE_SECTION.contains("zerg-ctl release"));
         assert!(GUIDE_SECTION.contains("plan(action=replace)"));

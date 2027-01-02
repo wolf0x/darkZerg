@@ -5,12 +5,16 @@ Usage:
   zerg-ctl status
   zerg-ctl tree
   zerg-ctl claim <session>
+  zerg-ctl begin <session> <task> <lease> '<premise>' '<hypothesis>'
   zerg-ctl scan <session> [task hypothesis]
   zerg-ctl complete <session> <task> <lease> [flag_ref]
   zerg-ctl release <session> <task> <lease> [reason]
 
 Only call `complete` with a judge-verified result. A wrong candidate must be
 recorded by the caller (e.g. a rejected list) and never attached as a fruit.
+A fresh lease has no slot budget until `begin` supplies a non-empty premise and
+a hypothesis that is new to the task ledger; `begin` returns goal_title and
+goal_notes to pass straight into goal(action=start).
 """
 import json
 import os
@@ -46,7 +50,8 @@ def request(path, payload=None):
 
 def main(argv):
     if len(argv) < 2:
-        print("usage: zerg-ctl status|tree|claim|scan|complete|release ...", file=sys.stderr)
+        print("usage: zerg-ctl status|tree|claim|begin|scan|complete|release ...",
+              file=sys.stderr)
         return 2
     cmd = argv[1]
     q = lambda path, sid, **kw: path + "?" + urllib.parse.urlencode(
@@ -63,6 +68,11 @@ def main(argv):
             out, rc = request(q("/scan", sid, task=argv[3], hypothesis=argv[4]))
         else:
             out, rc = request(q("/" + cmd, sid))
+    elif cmd == "begin" and len(argv) >= 7:
+        out, rc = request("/begin", {
+            "session": argv[2], "task": argv[3], "lease": int(argv[4]),
+            "premise": argv[5], "hypothesis": argv[6],
+        })
     elif cmd == "complete" and len(argv) >= 5:
         out, rc = request("/complete", {
             "session": argv[2], "task": argv[3], "lease": int(argv[4]),
@@ -74,7 +84,8 @@ def main(argv):
             "reason": argv[5] if len(argv) > 5 else "timeout",
         })
     else:
-        print("usage: zerg-ctl status|tree|claim|scan|complete|release ...", file=sys.stderr)
+        print("usage: zerg-ctl status|tree|claim|begin|scan|complete|release ...",
+              file=sys.stderr)
         return 2
     print(json.dumps(out, ensure_ascii=False))
     return rc

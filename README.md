@@ -169,6 +169,12 @@ tools: read, bash
 
 CTF 角色见 `deploy/rootfs/data/pi/agent/agents/`：`recon`（read, bash）、`exploit`（read, bash, edit, write）、`verify`（read, bash）、`worker`（read, bash, edit, write，默认通用角色）。
 
+### zerg-controller（多 session 池化仲裁器）
+
+`s1`/`s2`/`s3` 三个独立 `rpi` 会话共享唯一确定性仲裁器（`/usr/local/bin/zerg-controller`，监听 `127.0.0.1:18777`），客户端为 `/usr/local/bin/zerg-ctl`。题源队列 `.zerg/queue.jsonl` 每行一个任务：`{"id","title","online","flags","notes_dir","target","brief"}`（`target`/`brief` 可选，由 `claim` 原样透传给主代理读题）。
+
+**两阶段租约**：`claim` 只发租约与题目材料（`awaiting_begin=true`、`slot_budget=0`、`goal_title`、`goal_notes_template`）；主代理读题后用 `zerg-ctl begin <session> <task> <lease> '<premise>' '<hypothesis>'` 提交题目前提与首个具体假设，通过后才释放 `slot_budget` 并返回最终 `goal_title`/`goal_notes`（含 `done_when`、`required_flags`、`notes_dir`）用于 `goal(action=start)`。同一租约重复提交同一假设幂等；与 `task_ledger.hypotheses` 重复的假设（大小写不敏感）返回 `duplicate_hypothesis`；`begin` 同时把假设写入 ledger 并把该 goal 的 frontier 标签改为假设。`complete` 不因缺少 `begin` 被拒绝（避免平台已判对却丢分），事件里记录 `begun` 与 `hypothesis`。`status` 增加 `awaiting_begin` 计数，`goal_begin` 事件与 `lease_claim`/`goal_begin`/`fruit_attach` 同写 `events.jsonl`。
+
 ### zerg-watchdog（网络/进程恢复看门狗）
 
 s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。当**没有 rpi 主进程** + **健康检查通过**（`ZERG_WATCHDOG_HEALTH_URL` 设置了才检查；本地 compose 设为 `GET http://10.0.100.58` 返回 `"status":"ok"`，托管沙箱默认不检查）+ 最新会话最后一个 `goal-state` 的 `active.status == "active"` 时：把唤醒消息写入 `$RPI_WORKSPACE/.rpi/.resume-prompt`，再 `s6-svc -r/-u` 拉起 `rpi-orchestrator`；run 脚本会把该文件作为 `--continue` 会话的首条用户消息传给 rpi。两次重启至少间隔 `ZERG_WATCHDOG_COOLDOWN`（默认 300s）。`ZERG_WATCHDOG_ONCE=1` 可只跑一次巡检（手工验证），`ZERG_WATCHDOG_ENABLE=0` 关闭动作。

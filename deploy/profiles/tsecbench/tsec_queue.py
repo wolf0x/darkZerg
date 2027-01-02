@@ -53,6 +53,7 @@ def main():
             "online": online,
             "flags": flags,
             "notes_dir": "/data/workspace/tsec/" + code,
+            "brief": str(ch.get("description") or "")[:1200],
             "_difficulty": str(ch.get("difficulty") or "").strip().lower(),
         })
     tasks.sort(key=lambda t: (DIFFICULTY_RANK.get(t["_difficulty"], 3),
