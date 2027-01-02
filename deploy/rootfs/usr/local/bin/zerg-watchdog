@@ -1,48 +1,46 @@
 #!/usr/bin/env bash
 # zerg-watchdog —— 网络/进程恢复看门狗（s6 longrun，每 60s 巡检一次）。
 #
-# 触发条件（同时满足）：
-#   1) 没有 rpi 主进程在跑（pgrep -x rpi 为空）；
-#   2) 健康检查通过（默认 GET http://10.0.100.58 返回 `"status": "ok"`；置空关闭）；
-#   3) 最新会话最后一个 goal-state 的 active.status 为 active / waiting /
-#      budget_limited / paused（后两者注入清除预算并恢复的专用唤醒提示）。
-# 动作：写一条唤醒消息到 $ZERG_WORKSPACE/.rpi/.resume-prompt，然后由 s6 启动/重启
-#       rpi-orchestrator（run 脚本把该文件作为首条用户消息传给 rpi，见 run 注释）。
-# 冷却：两次重启至少间隔 ZERG_WATCHDOG_COOLDOWN 秒（默认 300），避免反复重启。
+# P6：按 session（s1..s$ZERG_SESSIONS）独立巡检。对每个 session，同时满足：
+#   1) 没有该 session 的 rpi 主进程在跑（pgrep -f "--session-id <sid>" 为空）；
+#   2) 健康检查通过（默认 ZERG_WATCHDOG_HEALTH_URL 为空 = 不检查）；
+#   3) 该 session 独立会话目录下最后一个 goal-state 的 active.status 为
+#      active / waiting / budget_limited / paused。
+# 动作：写唤醒消息到 $ZERG_WORKSPACE/.rpi/.resume-prompt-<sid>，再重启/拉起
+#       对应的 s6 服务（s1=rpi-orchestrator, s2=rpi-orchestrator-s2, ...）。
+# 冷却：每个 session 两次重启至少间隔 ZERG_WATCHDOG_COOLDOWN 秒（默认 300）。
 #
 # 环境变量：
-#   ZERG_WATCHDOG_ENABLE=1       0 关闭（常驻空转，不动作）
-#   ZERG_WATCHDOG_INTERVAL=60    巡检间隔（秒）
-#   ZERG_WATCHDOG_ONCE=0         1 只执行一次巡检后退出（手工验证用）
-#   ZERG_WATCHDOG_HEALTH_URL     健康检查地址；**默认空 = 不检查**（TSecBench 托管沙箱不能访问
-#                                10.0.100.58，只有本地 compose 才显式设 http://10.0.100.58）
-#   ZERG_WATCHDOG_HEALTH_EXPECT='"status"[[:space:]]*:[[:space:]]*"ok"'  响应需匹配的 ERE
-#   ZERG_WATCHDOG_SERVICE=/run/service/rpi-orchestrator
+#   ZERG_SESSIONS=3               期望的 session 数量（1 兼容旧单会话）
+#   ZERG_WATCHDOG_ENABLE=1        0 关闭（常驻空转，不动作）
+#   ZERG_WATCHDOG_INTERVAL=60     巡检间隔（秒）
+#   ZERG_WATCHDOG_ONCE=0          1 只执行一次巡检后退出（手工验证用）
+#   ZERG_WATCHDOG_HEALTH_URL      健康检查地址；默认空 = 不检查
+#   ZERG_WATCHDOG_HEALTH_EXPECT='"status"[[:space:]]*:[[:space:]]*"ok"'
 #   ZERG_WATCHDOG_COOLDOWN=300
-#   ZERG_WATCHDOG_RESUME_MSG=... 唤醒消息
+#   ZERG_WATCHDOG_RESUME_MSG=...  唤醒消息
 #   ZERG_WATCHDOG_LOG=$ZERG_WORKSPACE/zerg-watchdog.log
-#   ZERG_MODEL_GATE_BIN=/usr/local/bin/zerg-model-gate  模型网关熔断助手
-#   ZERG_MODEL_GATE_FAILS=3       连续传输失败达到该值即视为熔断（交给 run 脚本探测后恢复）
+#   ZERG_MODEL_GATE_BIN=/usr/local/bin/zerg-model-gate
+#   ZERG_MODEL_GATE_FAILS=3
 set -u
 
 ENABLE="${ZERG_WATCHDOG_ENABLE:-1}"
 INTERVAL="${ZERG_WATCHDOG_INTERVAL:-60}"
 ONCE="${ZERG_WATCHDOG_ONCE:-0}"
+SESSIONS="${ZERG_SESSIONS:-3}"
 WORKSPACE="${ZERG_WORKSPACE:-/data/workspace}"
-SESSION_DIR="${RPI_CODING_AGENT_SESSION_DIR:-/data/sessions}"
+SESSION_ROOT="${RPI_SESSION_ROOT:-/data/sessions}"
 HEALTH_URL="${ZERG_WATCHDOG_HEALTH_URL-}"
 HEALTH_EXPECT="${ZERG_WATCHDOG_HEALTH_EXPECT:-\"status\"[[:space:]]*:[[:space:]]*\"ok\"}"
-SERVICE="${ZERG_WATCHDOG_SERVICE:-/run/service/rpi-orchestrator}"
 COOLDOWN="${ZERG_WATCHDOG_COOLDOWN:-300}"
 LOG="${ZERG_WATCHDOG_LOG:-${WORKSPACE}/zerg-watchdog.log}"
-WAKE_FILE="${WORKSPACE}/.rpi/.resume-prompt"
 RESUME_MSG="${ZERG_WATCHDOG_RESUME_MSG:-网络已恢复（watchdog 检测到连通性正常）。请先确认目标当前状态与已有进度（查看 notes / 会话记录），重试刚才因网络失败的操作，继续执行目标直到完成；若目标确实已完成请调用 goal_complete。}"
 BUDGET_RESUME_MSG="${ZERG_WATCHDOG_BUDGET_RESUME_MSG:-上次运行因目标预算耗尽或自动暂停而停止（watchdog 检测到）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行目标直到完成；任务真正完成后才调用 goal_complete。}"
 GATE_BIN="${ZERG_MODEL_GATE_BIN:-/usr/local/bin/zerg-model-gate}"
 GATE_FAILS="${ZERG_MODEL_GATE_FAILS:-3}"
 
-LAST_RESTART=0
-LAST_NOTE=""
+declare -A LAST_RESTART=()
+declare -A LAST_NOTE=()
 
 log() {
     local line
@@ -54,14 +52,22 @@ log() {
 
 # 只在状态变化时记日志，避免每 60s 刷屏。
 note() {
-    [ "$1" = "$LAST_NOTE" ] && return 0
-    LAST_NOTE="$1"
-    log "$1"
+    local key="$1" msg="$2"
+    [ "${LAST_NOTE[$key]:-}" = "$msg" ] && return 0
+    LAST_NOTE[$key]="$msg"
+    log "[$key] $msg"
 }
 
-rpi_alive() {
-    pgrep -x rpi >/dev/null 2>&1 && return 0
-    pgrep -f '(^|/)rpi( |$)' >/dev/null 2>&1
+session_dir() { printf '%s/%s' "$SESSION_ROOT" "$1"; }
+session_service() {
+    case "$1" in
+        s1) printf 'rpi-orchestrator' ;;
+        *)  printf 'rpi-orchestrator-%s' "$1" ;;
+    esac
+}
+
+session_alive() {
+    pgrep -f -- "--session-id $1( |$)" >/dev/null 2>&1
 }
 
 healthy() {
@@ -73,8 +79,9 @@ healthy() {
 
 # 输出 "<status> <waiting>"（如 "active yes"）或 "none" / "unknown"。
 goal_state() {
-    local file
-    file="$(find "$SESSION_DIR" -type f -name '*.jsonl' ! -name '*.progress.jsonl' \
+    local dir file
+    dir="$(session_dir "$1")"
+    file="$(find "$dir" -type f -name '*.jsonl' ! -name '*.progress.jsonl' \
         -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
     [ -n "$file" ] || {
         printf 'none'
@@ -111,10 +118,10 @@ PY
 }
 
 s6_svstat() {
-    local bin
+    local bin svc="$1"
     for bin in "${ZERG_S6_SVSTAT:-}" /command/s6-svstat /package/admin/s6/command/s6-svstat; do
         [ -n "$bin" ] && [ -x "$bin" ] || continue
-        "$bin" "$SERVICE" 2>/dev/null && return 0
+        "$bin" "/run/service/${svc}" 2>/dev/null && return 0
     done
     return 1
 }
@@ -128,20 +135,24 @@ s6_svc() {
     return 1
 }
 
-tick() {
-    local now goal sv
-    now="$(date +%s)"
+service_path() {
+    local svc="$1"
+    printf '/run/service/%s' "$svc"
+}
 
-    if rpi_alive; then
-        note "rpi is running"
+check_session() {
+    local sid="$1" now goal svc sv wake_file wake_msg gate_fails
+    now="$(date +%s)"
+    if session_alive "$sid"; then
+        note "$sid" "rpi is running"
         return 0
     fi
 
-    goal="$(goal_state)"
+    goal="$(goal_state "$sid")"
     case "$goal" in
         active* | waiting* | budget_limited* | paused*) ;;
         *)
-            note "rpi not running; goal=${goal:-unknown}: nothing to resume"
+            note "$sid" "rpi not running; goal=${goal:-unknown}: nothing to resume"
             return 0
             ;;
     esac
@@ -153,46 +164,56 @@ tick() {
     # 模型通道熔断中：连续传输失败达到阈值后不要 blind 重启/注入，交给 run 脚本
     # 退避 + 探测网关后再恢复（见 zerg-model-gate）。
     if [ "${ZERG_MODEL_GATE:-1}" != "0" ] && [ -x "$GATE_BIN" ]; then
-        gate_fails="$("$GATE_BIN" status "$SESSION_DIR" 2>/dev/null | awk '{print $1}')"
+        gate_fails="$("$GATE_BIN" status "$(session_dir "$sid")" 2>/dev/null | awk '{print $1}')"
         case "$gate_fails" in '' | *[!0-9]*) gate_fails=0 ;; esac
         if [ "$gate_fails" -ge "$GATE_FAILS" ]; then
-            note "model gateway circuit open (${gate_fails} consecutive transport failures): waiting for the run script gate"
+            note "$sid" "model gateway circuit open (${gate_fails} consecutive transport failures): waiting for the run script gate"
             return 0
         fi
     fi
 
     if ! healthy; then
-        note "goal='${goal}' but health check failed (${HEALTH_URL:-disabled}): waiting for network"
+        note "$sid" "goal='${goal}' but health check failed (${HEALTH_URL:-disabled}): waiting for network"
         return 0
     fi
 
-    if [ "$LAST_RESTART" -ne 0 ] && [ $((now - LAST_RESTART)) -lt "$COOLDOWN" ]; then
-        note "resume cooldown: ${COOLDOWN}s not elapsed since last restart"
+    if [ "${LAST_RESTART[$sid]:-0}" -ne 0 ] && [ $((now - LAST_RESTART[$sid])) -lt "$COOLDOWN" ]; then
+        note "$sid" "resume cooldown: ${COOLDOWN}s not elapsed since last restart"
         return 0
     fi
 
-    mkdir -p "$(dirname "$WAKE_FILE")"
-    printf '%s\n' "$wake_msg" >"$WAKE_FILE" || {
-        log "failed to write wake prompt: $WAKE_FILE"
+    wake_file="${WORKSPACE}/.rpi/.resume-prompt-${sid}"
+    mkdir -p "$(dirname "$wake_file")"
+    printf '%s\n' "$wake_msg" >"$wake_file" || {
+        log "[$sid] failed to write wake prompt: $wake_file"
         return 1
     }
 
-    sv="$(s6_svstat 2>/dev/null || true)"
+    svc="$(session_service "$sid")"
+    sv="$(s6_svstat "$svc" 2>/dev/null || true)"
     if printf '%s' "$sv" | grep -q '^up'; then
-        s6_svc -r "$SERVICE" || true
-        note "goal='${goal}'; wrote wake prompt; restarted ${SERVICE} (service up but rpi absent)"
+        s6_svc -r "$(service_path "$svc")" || true
+        note "$sid" "goal='${goal}'; wrote wake prompt; restarted ${svc} (service up but rpi absent)"
     else
-        s6_svc -u "$SERVICE" || true
-        note "goal='${goal}'; wrote wake prompt; started ${SERVICE} (was down: ${sv:-unknown})"
+        s6_svc -u "$(service_path "$svc")" || true
+        note "$sid" "goal='${goal}'; wrote wake prompt; started ${svc} (was down: ${sv:-unknown})"
     fi
-    LAST_RESTART="$now"
+    LAST_RESTART[$sid]="$now"
+}
+
+tick() {
+    local sid
+    for i in $(seq 1 "$SESSIONS"); do
+        sid="s${i}"
+        check_session "$sid"
+    done
 }
 
 if [ "$INTERVAL" -lt 5 ] 2>/dev/null; then
     INTERVAL=5
 fi
 
-log "starting (interval=${INTERVAL}s health=${HEALTH_URL:-disabled} service=${SERVICE} cooldown=${COOLDOWN}s once=${ONCE})"
+log "starting (interval=${INTERVAL}s health=${HEALTH_URL:-disabled} sessions=${SESSIONS} cooldown=${COOLDOWN}s once=${ONCE})"
 
 if [ "$ENABLE" = "0" ]; then
     log "disabled via ZERG_WATCHDOG_ENABLE=0"

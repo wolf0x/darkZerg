@@ -1,0 +1,3 @@
+#!/command/with-contenv bash
+# s6 longrun: single-writer pool arbiter for multi-session runs.
+exec /usr/local/bin/zerg-controller

@@ -26,3 +26,10 @@
 - 任务开头若给出 `[progress notes]` 路径：每完成一步追加 1–3 行到该文件（已确认结论 / 脚本与产物路径 / 下一步）；失败或结束前先把当前状态落盘，并在同目录写 `RESULT.md`（结论、已提交候选及平台返回、产物路径、≤3 条下一步假设）。
 - 提交只通过 `tsec_submit.py`；`correct:false` 记入 `rejected.jsonl`，下一节点先读它，禁止重复提交同一候选；一题可把多个候选一次性枚举逐一验证，直到命中或证据耗尽。
 - 角色：按阶段设置 `role`：`recon`（只读信息收集）、`exploit`（写脚本与利用）、`verify`（独立核验 flag/产物）、`worker`（通用）。
+
+## 多 session 池化纪律（`zerg-ctl status` 成功时）
+
+- 题级租约与全局槽位由唯一仲裁器 `zerg-controller` 裁决：先 `zerg-ctl claim <session>` 再 `goal` / `plan` / `dispatch`；一个租约对应一个 goal，session 内严格串行。切题必须先 `goal_complete` 或 `goal_blocked`，再 `plan(action=replace)` 清空旧图与在飞波次，最后重新 `claim`。
+- 分片 ownership：只读写本租约 `notes_dir`（`/data/workspace/tsec/<unique_code>/`）下的文件，不得触碰其他 session 的题目录或租约；在线目标容器仍 ≤3，每容器 1 个写者。
+- 挂果只认平台 judge 确认结果：`tsec_submit.py` 返回 `correct:true` 后才调用 `zerg-ctl complete <session> <task> <lease>`；错误候选写入 `rejected.jsonl`，绝不作为果子挂入状态树。
+- `claim` 返回 `session_busy` 表示本 session 仍有活跃租约（常见于重启恢复）：先续做或 `zerg-ctl release`，不可另领新题。所有 pending 结算完且时间富余时执行 `zerg-ctl scan <session>` 重开未结果枝，并换假设长出新 frontier。

@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""zerg-ctl -- CLI client for the pool arbiter (zerg-controller).
+
+Usage:
+  zerg-ctl status
+  zerg-ctl tree
+  zerg-ctl claim <session>
+  zerg-ctl scan <session>
+  zerg-ctl complete <session> <task> <lease> [flag_ref]
+  zerg-ctl release <session> <task> <lease> [reason]
+
+Only call `complete` with a judge-verified result. A wrong candidate must be
+recorded by the caller (e.g. a rejected list) and never attached as a fruit.
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PORT = os.environ.get("ZERG_CONTROLLER_PORT", "18777") or "18777"
+BASE = os.environ.get("ZERG_CONTROLLER_URL", "http://127.0.0.1:%s" % PORT).rstrip("/")
+
+
+def request(path, payload=None):
+    url = BASE + path
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8")), 0
+    except urllib.error.HTTPError as err:
+        try:
+            return json.loads(err.read().decode("utf-8")), 1
+        except Exception:
+            return {"error": "http_%d" % err.code}, 1
+    except Exception as err:  # noqa: BLE001 - CLI reports transport errors as JSON
+        return {"error": "%s: %s" % (type(err).__name__, err)}, 1
+
+
+def main(argv):
+    if len(argv) < 2:
+        print("usage: zerg-ctl status|tree|claim|scan|complete|release ...", file=sys.stderr)
+        return 2
+    cmd = argv[1]
+    q = lambda path, sid: path + "?" + urllib.parse.urlencode({"session": sid})
+    if cmd == "status":
+        out, rc = request("/status")
+    elif cmd == "tree":
+        out, rc = request("/tree")
+    elif cmd in ("claim", "scan"):
+        # Default to the session id injected by zerg-session-run so each
+        # rpi process can call `zerg-ctl claim` without naming itself.
+        sid = argv[2] if len(argv) >= 3 else os.environ.get("ZERG_SESSION_ID", "")
+        out, rc = request(q("/" + cmd, sid))
+    elif cmd == "complete" and len(argv) >= 5:
+        out, rc = request("/complete", {
+            "session": argv[2], "task": argv[3], "lease": int(argv[4]),
+            "flag_ref": argv[5] if len(argv) > 5 else "",
+        })
+    elif cmd == "release" and len(argv) >= 5:
+        out, rc = request("/release", {
+            "session": argv[2], "task": argv[3], "lease": int(argv[4]),
+            "reason": argv[5] if len(argv) > 5 else "timeout",
+        })
+    else:
+        print("usage: zerg-ctl status|tree|claim|scan|complete|release ...", file=sys.stderr)
+        return 2
+    print(json.dumps(out, ensure_ascii=False))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

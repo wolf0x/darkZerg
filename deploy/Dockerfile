@@ -173,13 +173,19 @@ COPY deploy/rootfs/ /
 COPY deploy/profiles/ /data/profiles/
 
 # 后置覆盖，避免改动早期 ENV 层导致 apt/seclists/pip 等大层缓存全部失效
-ENV RPI_ORCHESTRATOR_STALL_WAVES=2
+ENV RPI_ORCHESTRATOR_STALL_WAVES=2 \
+    ZERG_SESSIONS=3 \
+    ZERG_CONTROLLER_PORT=18777
 
 RUN set -eux; \
     chmod 0755 /etc/s6-overlay/s6-rc.d/rpi-orchestrator/run \
+        /etc/s6-overlay/s6-rc.d/rpi-orchestrator-s2/run \
+        /etc/s6-overlay/s6-rc.d/rpi-orchestrator-s3/run \
+        /etc/s6-overlay/s6-rc.d/zerg-controller/run \
         /etc/s6-overlay/s6-rc.d/zerg-watchdog/run /usr/local/bin/zerg-watchdog \
         /usr/local/bin/zerg-bootstrap /usr/local/bin/zerg-model-gate \
-        /usr/local/bin/zerg-bash; \
+        /usr/local/bin/zerg-bash /usr/local/bin/zerg-session-run \
+        /usr/local/bin/zerg-controller /usr/local/bin/zerg-ctl; \
     mkdir -p /data/sessions /data/workspace; \
     test -f /etc/s6-overlay/s6-rc.d/rpi-orchestrator/type; \
     test -f /etc/s6-overlay/s6-rc.d/user/contents.d/rpi-orchestrator; \
@@ -189,6 +195,15 @@ RUN set -eux; \
     test -x /usr/local/bin/zerg-bootstrap; \
     test -x /usr/local/bin/zerg-model-gate; \
     test -x /usr/local/bin/zerg-bash; \
+    test -x /usr/local/bin/zerg-session-run; \
+    test -x /usr/local/bin/zerg-controller; \
+    test -x /usr/local/bin/zerg-ctl; \
+    test -f /etc/s6-overlay/s6-rc.d/zerg-controller/type; \
+    test -f /etc/s6-overlay/s6-rc.d/user/contents.d/zerg-controller; \
+    test -f /etc/s6-overlay/s6-rc.d/rpi-orchestrator-s2/type; \
+    test -f /etc/s6-overlay/s6-rc.d/user/contents.d/rpi-orchestrator-s2; \
+    test -f /etc/s6-overlay/s6-rc.d/rpi-orchestrator-s3/type; \
+    test -f /etc/s6-overlay/s6-rc.d/user/contents.d/rpi-orchestrator-s3; \
     grep -q '"shellPath"' /data/pi/agent/settings.json; \
     test -f /data/pi/agent/extensions/librpi_orchestrator.so; \
     test -f /data/pi/agent/extensions/librpi_goal.so; \

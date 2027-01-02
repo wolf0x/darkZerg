@@ -1,0 +1,305 @@
+#!/bin/bash
+# s6 longrun：监督一个独立 rpi session 主进程（P6 多 session 池化）。
+# 注意：调用方 s6 run 已通过 with-contenv 加载容器环境；这里绝不能再套一层
+# with-contenv，否则会重置已导出的 ZERG_SESSION_ID，导致 s2/s3 全部退回 s1。
+# 由 rpi-orchestrator(s1) / rpi-orchestrator-s2 / rpi-orchestrator-s3 分别以
+# ZERG_SESSION_ID=s1|s2|s3 调用；每个 session 使用独立的会话目录与唤醒文件，
+# 全局槽位、题级租约与树化状态交由唯一的 zerg-controller 仲裁。
+# ZERG_SESSIONS=1 可退回单 session 模式（s2/s3 常驻空转），兼容旧回归。
+#
+# 与 rpi v1.6.0 的 CLI 对照后的要点（见 README「与 SDD 的偏差」）：
+#   1. rpi 的 `-c` 是 `--continue` 的短选项，不是 cwd；工作目录用 `cd` 设置。
+#   2. `--continue` 在会话目录为空时以 “no session matches the most recent session”
+#      退出，会导致新容器启动即崩溃循环；这里仅在存在会话文件时才追加 `--continue`。
+#   3. 启动即自动开始当前任务：无历史会话时把通用 `/data/workspace/BOOT.md`
+#      （或 ZERG_BOOT_PROMPT / ZERG_BOOT_PROMPT_FILE）作为首条用户消息交给
+#      `rpi --console --session-id zerg`，不需要人工输入；`ZERG_AUTOSTART=0` 可关闭。
+#      比赛专属配置通过 `ZERG_PROFILE=<name>` 从 /data/profiles/<name> 覆盖进工作区。
+#   4. 模型网关配置由 zerg-bootstrap 从环境变量生成 `/data/pi/agent/models.json`
+#      （镜像内不含任何 API key）。
+set -euo pipefail
+
+: "${RPI_CODING_AGENT_DIR:=/data/pi/agent}"
+: "${RPI_SESSION_ROOT:=/data/sessions}"
+: "${ZERG_SESSIONS:=3}"
+: "${ZERG_SESSION_ID:=s1}"
+: "${RPI_ORCHESTRATOR_AGENTS_DIR:=/data/pi/agent/agents}"
+: "${RPI_ORCHESTRATOR_GUIDE:=1}"
+: "${RPI_WORKSPACE:=/data/workspace}"
+sid="${ZERG_SESSION_ID}"
+case "${sid}" in
+    s1) want=1 ;;
+    s2) want=2 ;;
+    s3) want=3 ;;
+    *)  want=1 ;;
+esac
+if [ "${want}" -gt "${ZERG_SESSIONS}" ]; then
+    echo "[zerg] session ${sid} disabled (ZERG_SESSIONS=${ZERG_SESSIONS}); idling" >&2
+    while :; do sleep 3600; done
+fi
+# Each session gets an isolated session-dir so watchdog, goal_state and
+# zerg-model-gate can inspect it without racing other sessions.
+export RPI_CODING_AGENT_SESSION_DIR="${RPI_SESSION_ROOT}/${sid}"
+# Default bash timeout (rpi-cli reads RPI_BASH_TIMEOUT) and the hard wall-time
+# cap enforced by /usr/local/bin/zerg-bash (settings.json shellPath) even when
+# the model passes a larger timeout argument.
+: "${RPI_BASH_TIMEOUT:=60}"
+: "${ZERG_BASH_HARD_LIMIT:=90}"
+export RPI_CODING_AGENT_DIR RPI_CODING_AGENT_SESSION_DIR \
+       RPI_ORCHESTRATOR_AGENTS_DIR RPI_ORCHESTRATOR_GUIDE \
+       RPI_BASH_TIMEOUT ZERG_BASH_HARD_LIMIT ZERG_SESSION_ID
+
+mkdir -p "${RPI_CODING_AGENT_SESSION_DIR}" "${RPI_WORKSPACE}"
+cd "${RPI_WORKSPACE}"
+
+# Only s1 performs bootstrap and profile copy, so 3 concurrent sessions never
+# race on /data/pi/agent/models.json or /data/workspace. Other sessions wait
+# for the ready marker before starting rpi.
+ready_file="${RPI_WORKSPACE}/.rpi/.profile-ready"
+if [[ "${sid}" == "s1" ]]; then
+    # 模型网关配置：平台用环境变量注入（MODEL_API_KEY / MODEL_BASE_URL / MODEL_ID），
+    # 由 bootstrap 生成 /data/pi/agent/models.json；镜像里不预置任何密钥。
+    if [[ -x /usr/local/bin/zerg-bootstrap ]]; then
+        /usr/local/bin/zerg-bootstrap || echo "[zerg] bootstrap failed (continuing)" >&2
+    fi
+
+    # 可选比赛 profile：镜像默认只带通用 BOOT.md / AGENTS.md / tools.md。
+    # 显式设置 ZERG_PROFILE（如 tsecbench）时，才把 /data/profiles/<name> 下的
+    # 任务说明与规则覆盖进 /data/workspace；不设置则完全不加载任何比赛专属内容。
+    profile="${ZERG_PROFILE:-}"
+    if [[ -n "${profile}" ]]; then
+        pdir="/data/profiles/${profile}"
+        if [[ -d "${pdir}" ]]; then
+            echo "[zerg] applying profile '${profile}' from ${pdir}" >&2
+            cp -rf "${pdir}"/. "${RPI_WORKSPACE}/"
+            # Profile scripts are invoked as `python3 <name>` but keep them runnable
+            # too; done generically so any profile layout works.
+            for f in "${pdir}"/*.py "${pdir}"/*.sh; do
+                [ -f "${f}" ] || continue
+                chmod +x "${RPI_WORKSPACE}/$(basename "${f}")"
+            done
+        else
+            echo "[zerg] warning: profile directory not found: ${pdir}" >&2
+        fi
+    fi
+    mkdir -p "$(dirname "${ready_file}")"
+    touch "${ready_file}"
+else
+    for _ in $(seq 1 60); do
+        [ -f "${ready_file}" ] && break
+        sleep 0.5
+    done
+fi
+
+# rpi defaults are --timeout 600 and --stream-idle-timeout 300: a stalled
+# gateway response can pin the main loop for 5-10 minutes. Bound both so a
+# hung request fails fast and P0 circuit-breaking can engage.
+: "${RPI_LLM_TIMEOUT:=180}"
+: "${RPI_STREAM_IDLE_TIMEOUT:=60}"
+args=("--session-dir" "${RPI_CODING_AGENT_SESSION_DIR}"
+      "--timeout" "${RPI_LLM_TIMEOUT}"
+      "--stream-idle-timeout" "${RPI_STREAM_IDLE_TIMEOUT}")
+resumed=0
+if find "${RPI_CODING_AGENT_SESSION_DIR}" -type f -name '*.jsonl' \
+        ! -name '*.progress.jsonl' -print -quit 2>/dev/null | grep -q .; then
+    args=("--continue" "${args[@]}")
+    resumed=1
+    echo "[zerg] resuming most recent session under ${RPI_CODING_AGENT_SESSION_DIR}" >&2
+else
+    echo "[zerg] no previous session; starting a fresh one" >&2
+fi
+
+extra_has_console=0
+# 可选的额外参数（例如 --console / --model ...）；空格分隔，不支持带空格的参数。
+if [[ -n "${RPI_EXTRA_ARGS:-}" ]]; then
+    read -r -a extra <<< "${RPI_EXTRA_ARGS}"
+    for tok in "${extra[@]}"; do
+        [[ "${tok}" == "--console" ]] && extra_has_console=1
+    done
+    args+=("${extra[@]}")
+fi
+
+# 读取会话目录里最新会话的 goal 状态，输出 "<status> <waiting>" 或 "none"/"unknown"。
+goal_state() {
+    local dir="$1" file
+    file="$(find "$dir" -type f -name '*.jsonl' ! -name '*.progress.jsonl' \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+    [ -n "$file" ] || { echo none; return 0; }
+    python3 - "$file" 2>/dev/null <<'PY' || echo unknown
+import json, sys
+last = None
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"goal-state"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            data = rec.get("data") if isinstance(rec, dict) else None
+            if rec.get("customType") == "goal-state" and isinstance(data, dict):
+                last = data
+except OSError:
+    pass
+if not last:
+    print("none")
+    raise SystemExit
+active = last.get("active")
+if not isinstance(active, dict):
+    # 有 goal-state 记录但 active 为空：goal 已 complete/归档，绝不能当作“未开始”去续跑。
+    print("finished")
+    raise SystemExit
+status = str(active.get("status") or "").strip().lower() or "unknown"
+waiting = "yes" if active.get("waiting") else "no"
+print(f"{status} {waiting}")
+PY
+}
+
+use_console=0
+auto_msg=""
+wake_file="${RPI_WORKSPACE}/.rpi/.resume-prompt-${sid}"
+
+if [[ "${resumed}" = "0" ]]; then
+    # 首次启动：注入通用引导或外部指定的任务提示作为首条用户消息。
+    # 优先级：ZERG_BOOT_PROMPT（直接给文本）> ZERG_BOOT_PROMPT_FILE > ${RPI_WORKSPACE}/BOOT.md
+    if [[ "${ZERG_AUTOSTART:-1}" != "0" ]]; then
+        boot="${ZERG_BOOT_PROMPT_FILE:-${RPI_WORKSPACE}/BOOT.md}"
+        if [[ -n "${ZERG_BOOT_PROMPT:-}" ]]; then
+            auto_msg="${ZERG_BOOT_PROMPT}"
+        elif [[ -s "${boot}" ]]; then
+            auto_msg="$(cat "${boot}")"
+        else
+            auto_msg="查看 /data/workspace 下的任务说明与 AGENTS.md，并开始执行当前任务。"
+        fi
+        use_console=1
+        args+=("--session-id" "${sid}")
+        echo "[zerg] autostart: injecting initial prompt (${#auto_msg} chars, source=${ZERG_BOOT_PROMPT:-${boot}})" >&2
+    fi
+elif [[ -s "${wake_file}" ]]; then
+    # 看门狗唤醒消息：zerg-watchdog 在检测到网络恢复且 goal 仍为 active 时写入
+    # ${RPI_WORKSPACE}/.rpi/.resume-prompt；作为本次启动的首条用户消息传给 rpi。
+    auto_msg="$(cat "${wake_file}")"
+    rm -f "${wake_file}"
+    use_console=1
+    echo "[zerg] injecting watchdog resume prompt (${#auto_msg} bytes)" >&2
+elif [[ "${ZERG_AUTO_RESUME:-1}" != "0" ]]; then
+    # 自动续跑：会话最后的 goal 仍 active / waiting / budget_limited / paused，或尚未建立，
+    # 但 s6 重启时没有人给它发消息，会一直空等。这里注入续跑/自愈提示，120s 节流避免重启风暴。
+    # 若模型通道连续出现传输失败（默认 ≥3 次），不再按固定节流死撞网关：指数退避等待，
+    # 先用 zerg-model-gate probe 确认网关可达，再注入一次恢复提示（P0 熔断）。
+    gstate="$(goal_state "${RPI_CODING_AGENT_SESSION_DIR}" || true)"
+    marker="${RPI_WORKSPACE}/.rpi/.last-autoresume-${sid}"
+    now="$(date +%s)"
+    last=0
+    if [[ -f "${marker}" ]]; then
+        last="$(cat "${marker}" 2>/dev/null || echo 0)"
+    fi
+    if [[ "${gstate}" == active* || "${gstate}" == waiting* || "${gstate}" == none || \
+          "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
+        gate_bin="${ZERG_MODEL_GATE_BIN:-/usr/local/bin/zerg-model-gate}"
+        gate_fails=0
+        gate_last_ms=0
+        if [[ "${ZERG_MODEL_GATE:-1}" != "0" && -x "${gate_bin}" ]]; then
+            read -r gate_fails gate_last_ms <<<"$("${gate_bin}" status "${RPI_CODING_AGENT_SESSION_DIR}" 2>/dev/null || echo "0 0")"
+        fi
+        case "${gate_fails}" in ''|*[!0-9]*) gate_fails=0 ;; esac
+        gate_last_ms="${gate_last_ms:-0}"
+        case "${gate_last_ms}" in ''|*[!0-9]*) gate_last_ms=0 ;; esac
+        gate_threshold="${ZERG_MODEL_GATE_FAILS:-3}"
+        if [[ "${gate_fails}" -ge "${gate_threshold}" ]]; then
+            gate_cap="${ZERG_MODEL_GATE_MAX:-600}"
+            delay="${ZERG_MODEL_GATE_BASE:-120}"
+            steps=$(( gate_fails - gate_threshold ))
+            [ "${steps}" -gt 6 ] && steps=6
+            i=0
+            while [ "${i}" -lt "${steps}" ] && [ "${delay}" -lt "${gate_cap}" ]; do
+                delay=$(( delay * 2 ))
+                i=$(( i + 1 ))
+            done
+            [ "${delay}" -gt "${gate_cap}" ] && delay="${gate_cap}"
+            last_s=$(( gate_last_ms / 1000 ))
+            wait_s=$(( last_s + delay - now ))
+            if [ "${wait_s}" -gt 0 ]; then
+                echo "[zerg] model-gate: ${gate_fails} consecutive transport failures; sleeping ${wait_s}s (window ${delay}s)" >&2
+                sleep "${wait_s}"
+            fi
+            gate_ok=1
+            while ! "${gate_bin}" probe; do
+                case "$(goal_state "${RPI_CODING_AGENT_SESSION_DIR}" || true)" in
+                    active*|waiting*|none|budget_limited*|paused*) ;;
+                    *)
+                        echo "[zerg] model-gate: goal is no longer active; leaving gate" >&2
+                        gate_ok=0
+                        break
+                        ;;
+                esac
+                echo "[zerg] model-gate: waiting ${delay}s before probing again" >&2
+                sleep "${delay}"
+            done
+            if [ "${gate_ok}" = "1" ]; then
+                mkdir -p "$(dirname "${marker}")"
+                date +%s > "${marker}" 2>/dev/null || true
+                auto_msg="上次运行因模型通道连续 ${gate_fails} 次传输失败而中断。请先核对已有进度（notes / 结果文件 / 会话记录）再继续执行目标；若目标已完成请调用 goal_complete。"
+                use_console=1
+                echo "[zerg] model-gate: gateway reachable after ${gate_fails} transport failures; injecting recovery prompt" >&2
+            fi
+        else
+            # 节流：两次注入至少 120s；none（首次启动就被打断）15s。
+            # 未到时间就等够再发（不是直接跳过），否则 s6 重启后 rpi 会进空 TUI 挂死。
+            if [[ "${gstate}" == none ]]; then gap=15; else gap=120; fi
+            remain=$(( gap - (now - last) ))
+            if [[ "${remain}" -gt 0 ]]; then
+                echo "[zerg] auto-resume throttle: sleep ${remain}s before retry" >&2
+                sleep "${remain}"
+            fi
+            mkdir -p "$(dirname "${marker}")"
+            date +%s > "${marker}"
+            if [[ "${gstate}" == none ]]; then
+                auto_msg="上次启动中断了（任务尚未开始或 goal 还没有建立）。请查看 /data/workspace 下的任务材料与 AGENTS.md，继续当前任务；若尚未启动 goal，先调用 goal 工具（action=start，不传预算参数）再继续。"
+            elif [[ "${gstate}" == budget_limited* || "${gstate}" == paused* ]]; then
+                # goal(action="limit") 不接受 0；清除预算必须用 /goal turns 0 等斜杠命令。
+                auto_msg="上次运行因目标预算耗尽或自动暂停而停止（goal=${gstate}）。请先执行 /goal turns 0（必要时再执行 /goal time 0、/goal tokens 0）清除预算限制，然后执行 /goal resume；接着核对已有 notes 与产物，继续执行当前任务直到完成；任务真正完成后才调用 goal_complete。"
+            else
+                auto_msg="上次运行中断了（goal=${gstate}）。请先核对已有进度（notes 与会话记录），然后继续执行目标直到完成；若目标已完成请调用 goal_complete。"
+            fi
+            use_console=1
+            echo "[zerg] auto-resume: goal=${gstate}; injecting resume prompt" >&2
+        fi
+    fi
+fi
+
+if [[ "${use_console}" == "1" && "${extra_has_console}" != "1" ]]; then
+    args+=("--console")
+fi
+if [[ -n "${auto_msg}" ]]; then
+    # Tag the initial prompt with the session id so every main agent knows its
+    # pool slot (used by `zerg-ctl claim <session>`) and can be identified in
+    # gateway logs. Harmless in single-session mode.
+    auto_msg="[zerg-session: ${sid}] ${auto_msg}"
+    args+=("${auto_msg}")
+fi
+
+echo "[zerg] exec rpi (console=${use_console} resumed=${resumed} msg_bytes=${#auto_msg})" >&2
+
+rpi_bin="${RPI_BIN:-/usr/local/bin/rpi}"
+if [[ -t 0 && -t 1 ]]; then
+    # 有 TTY：直接 exec，rpi 直接接收 s6 / docker stop 的 SIGTERM（AC-7）。
+    exec "${rpi_bin}" "${args[@]}"
+fi
+
+# --console 是逐行 REPL，不需要 TTY；无 tty 的自动启动走这里，日志直接进 docker logs。
+if [[ "${use_console}" == "1" ]]; then
+    exec "${rpi_bin}" "${args[@]}"
+fi
+
+# 无 TTY（s6 默认场景）：rpi 会自动降级到一次性 --print 模式并很快退出，
+# s6 将无限重启。这里用 script(1) 分配 pty 让 TUI 常驻；stdin=/dev/null 时
+# script 不会因 EOF 结束会话（见 script(1) BUGS/NOTES）。
+if command -v script >/dev/null 2>&1; then
+    cmd="$(printf '%q ' "${rpi_bin}" "${args[@]}")"
+    echo "[zerg] no tty; running under script(1) pty: ${cmd}" >&2
+    exec script -q -f -e -c "${cmd}" /dev/null
+fi
+echo "[zerg] warning: no tty and script(1) unavailable; rpi may exit immediately" >&2
+exec "${rpi_bin}" "${args[@]}"

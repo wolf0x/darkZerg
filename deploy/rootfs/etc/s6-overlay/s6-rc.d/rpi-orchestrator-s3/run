@@ -1,0 +1,4 @@
+#!/command/with-contenv bash
+# s6 longrun: session s3.
+export ZERG_SESSION_ID=s3
+exec /usr/local/bin/zerg-session-run

@@ -266,7 +266,31 @@ Progress notes and continuation:
   `RPI_ORCHESTRATOR_REJECTED_FILE`) exists next to a node's notes directory or
   up to two levels above it, its tail is prepended to the child task as
   `[rejected candidates]`; have submissions append rejected candidates there
-  so retries and sibling nodes do not resubmit them."#;
+  so retries and sibling nodes do not resubmit them.
+
+Pooled session protocol (active only when `zerg-ctl status` succeeds; otherwise
+ignore this section and work as a standalone session):
+- This run is one of several independent sessions sharing one arbiter. Do not
+  choose tasks yourself: call `zerg-ctl claim <session>` first. A claim returns
+  a task lease, `notes_dir`, `total_flags` and `slot_budget`.
+- On a lease: call `goal(action=start, title=...)`, then `plan(action=set)` and
+  `dispatch(maxParallel=<slot_budget>, waitSecs=60)`. Keep every node's
+  `notesFile` and result file inside the lease's `notes_dir`; never write to
+  another session's lease or directory.
+- Attach a fruit only for a judge/external-verifier confirmed result by calling
+  `zerg-ctl complete <session> <task> <lease> [flag_ref]`. Wrong candidates go
+  to a rejected list, never as fruits. When `complete=true`, call
+  `goal_complete`, then `plan(action=replace)` to clear the graph and in-flight
+  wave, then claim the next task and start a new goal. One goal per lease,
+  always serial within a session.
+- On timeout or stalemate: call `zerg-ctl release <session> <task> <lease>
+  timeout`, then `goal_blocked`, then `plan(action=replace)` and claim the next
+  task. `claim` can return `session_busy` with your existing lease after a
+  restart: resume or release that lease before claiming anything new.
+- When all pending tasks are settled and time remains, `zerg-ctl scan <session>`
+  reopens an unfruited branch; grow a new frontier with a different hypothesis.
+- The arbiter alone holds global slots, online limits and the revisioned tree.
+  Never write shared pool state directly from a session."#;
 
 /// Tri-state read of [`GUIDE_ENV`]: `Some(true)` force on, `Some(false)` force
 /// off, `None` means "decide from the goal state".
@@ -438,6 +462,14 @@ mod tests {
         assert!(guide_tools_available(
             &serde_json::json!({"cwd":"/project"})
         ));
+    }
+
+    #[test]
+    fn guide_includes_pooled_session_protocol() {
+        assert!(GUIDE_SECTION.contains("zerg-ctl claim <session>"));
+        assert!(GUIDE_SECTION.contains("zerg-ctl complete"));
+        assert!(GUIDE_SECTION.contains("zerg-ctl release"));
+        assert!(GUIDE_SECTION.contains("plan(action=replace)"));
     }
 
     #[test]
