@@ -146,7 +146,7 @@ docker compose -f deploy/docker-compose.yml exec zerg-ctf \
 - **运行数据采集（tsecbench profile）**：`bench_snapshot.py` 每 60 秒把平台 `correct_flag_count`/容器状态追加到 `/data/workspace/.bench/snapshots.jsonl`（由 BOOT 指示后台启动）；赛后用仓库 `scripts/bench_report.py <容器数据目录>` 生成吞吐、效率、并发、长工具占比与判定表。
 - **逐节点验收**：子进程退出码 0 之后，若声明 `expectFile` 则检查文件存在；若声明 `verify` 则执行命令并要求 exit 0；不满足标记 `failed`。`failed` 的下游传递性 `skipped`。
 - **无进展检测**：ready set 为空但仍有 `pending` 节点 → 返回 `no progress` 错误，不空转。
-- **停滞检测（本项目新增，SDD §4.3 / 阶段二）**：连续 `RPI_ORCHESTRATOR_STALL_WAVES` 波（默认 3，`0` 关闭）没有新增 `done` 节点 → 注入 `STALLED` 通知；后续 `dispatch` 返回错误，直到：
+- **停滞检测（本项目新增，SDD §4.3 / 阶段二）**：连续 `RPI_ORCHESTRATOR_STALL_WAVES` 波（镜像/deploy 默认 2，crate 内置默认 3，`0` 关闭）没有新增 `done` 节点 → 注入 `STALLED` 通知；后续 `dispatch` 返回错误，直到：
   - `plan(action="set")` 重写计划（清除停滞计数），或
   - `dispatch(acknowledgeStall=true)` 显式确认（通常先 `plan(update ...)` 修订图）。
   `plan(action="update")` 不会清除计数——反复小改图重试正是要拦截的空转模式。
@@ -209,7 +209,7 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `RPI_CODING_AGENT_SESSION_DIR` | `/data/sessions` | 会话持久化目录（卷） |
 | `RPI_ORCHESTRATOR_AGENTS_DIR` | `/data/pi/agent/agents` | 角色定义目录 |
 | `RPI_ORCHESTRATOR_GUIDE` | `1` | 向 system prompt 注入 plan/dispatch 编排引导 |
-| `RPI_ORCHESTRATOR_STALL_WAVES` | `3` | 连续无新增 done 的波数阈值，`0` 关闭 |
+| `RPI_ORCHESTRATOR_STALL_WAVES` | `2` | 连续无新增 done 的波数阈值（镜像/deploy 默认，crate 默认 3），`0` 关闭 |
 | `RPI_ORCHESTRATOR_RESULT_FILE` | `RESULT.md` | 节点结果文件名（写在 `notesFile` 同目录；仅纯文件名，非法值回退默认） |
 | `RPI_ORCHESTRATOR_TRACE` | `0` | `1`/`true`/`on` 开启只读观测埋点（默认关闭，零行为变化） |
 | `RPI_ORCHESTRATOR_TRACE_DIR` | `${RPI_WORKSPACE}/.rpi/orchestrator-trace` | 埋点目录，内含 `orchestrator-trace.jsonl` 与隔离的 `sessions/` |

@@ -32,6 +32,8 @@ const NOTES_PREPEND_BYTES: usize = 3_000;
 const RESULT_PREPEND_BYTES: usize = 1_200;
 /// How much of a failed node's notes file is returned to the parent.
 const NOTES_FAILURE_BYTES: usize = 3_000;
+/// Minimum notes size (bytes) considered usable progress for failure triage.
+const PROGRESS_NOTES_MIN_BYTES: u64 = 200;
 /// How much of a node's sibling result file is returned to the parent.
 const RESULT_FILE_BYTES: usize = 1_800;
 /// Stdout placeholder emitted by the child CLI when it produced no final text.
@@ -306,16 +308,18 @@ fn apply_node_outcome(
         (Ok(text), Err(reason)) => {
             node.status = Status::Failed;
             let base = summarize(&format!("{reason}\n---\n{text}"));
+            let prefix = failure_diagnosis_prefix(notes.as_deref());
             node.result = Some(format!(
-                "{base}{}{appendix}",
+                "{prefix}{base}{}{appendix}",
                 failure_notes_block(notes.as_deref())
             ));
         }
         (Err(error), _) => {
             node.status = Status::Failed;
             let base = summarize(&error);
+            let prefix = failure_diagnosis_prefix(notes.as_deref());
             node.result = Some(format!(
-                "{base}{}{appendix}",
+                "{prefix}{base}{}{appendix}",
                 failure_notes_block(notes.as_deref())
             ));
         }
@@ -930,6 +934,21 @@ fn result_file_appendix(notes_abs: Option<&Path>) -> String {
     format!("\n\n[result file] {}\n{content}", path.display())
 }
 
+/// Prefix for a failed node's result, separating "progress recorded but
+/// acceptance failed" from "no usable progress", without changing `Status`.
+fn failure_diagnosis_prefix(notes_abs: Option<&Path>) -> &'static str {
+    let has_progress = notes_abs
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len() >= PROGRESS_NOTES_MIN_BYTES)
+        .unwrap_or(false);
+    if has_progress {
+        "[failed-with-progress: notes hold usable progress; read the tail, resume with a new \
+         hypothesis and keep or lower maxTurns] "
+    } else {
+        "[failed-no-progress: no usable notes; narrow the task or switch to another task] "
+    }
+}
+
 /// Text appended to a failed node's result: the notes tail, or a marker that
 /// no progress was recorded.
 fn failure_notes_block(notes_abs: Option<&Path>) -> String {
@@ -938,14 +957,14 @@ fn failure_notes_block(notes_abs: Option<&Path>) -> String {
     };
     match read_notes_tail(path, NOTES_FAILURE_BYTES) {
         Some(notes) => format!(
-            "\n\n--- notes tail: {} ---\n{notes}\n---\nTo continue: plan(update) with \
-             reset=[<node id>] (optionally raise maxTurns) then dispatch again; these notes are \
-             prepended to the retried task automatically.",
+            "\n\n--- notes tail: {} ---\n{notes}\n---\nTo continue: read the tail, change the \
+             hypothesis, then plan(update) with reset=[<node id>] (keep or lower maxTurns) and \
+             dispatch again; these notes are prepended to the retried task automatically.",
             path.display()
         ),
         None => format!(
             "\n\n[notes] {} is missing or empty: the child recorded no progress. Narrow the task \
-             or raise maxTurns before retrying.",
+             or switch to another task before retrying.",
             path.display()
         ),
     }
@@ -1415,6 +1434,45 @@ mod tests {
         assert!(block.contains("reset="), "{block}");
 
         assert_eq!(failure_notes_block(None), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failure_diagnosis_distinguishes_progress_from_empty_notes() {
+        let dir = temp_notes_dir("failure-triage");
+        let notes = dir.join("NOTES.md");
+        let mut graph = Graph::from_nodes_value(&serde_json::json!([
+            {"id": "n1", "task": "solve X", "notesFile": notes.to_string_lossy()}
+        ]))
+        .unwrap();
+        let snapshot = graph.clone();
+        let reason = "expected file was not produced: RESULT.md".to_string();
+
+        apply_node_outcome(
+            &mut graph,
+            &snapshot,
+            "n1",
+            Ok("partial".to_string()),
+            Err(reason.clone()),
+            None,
+        );
+        let text = graph.get("n1").unwrap().result.as_deref().unwrap();
+        assert!(text.contains("[failed-no-progress"), "{text}");
+        assert!(text.contains(&reason), "{text}");
+        assert_eq!(graph.get("n1").unwrap().status, Status::Failed);
+
+        std::fs::write(&notes, "x".repeat(PROGRESS_NOTES_MIN_BYTES as usize)).unwrap();
+        apply_node_outcome(
+            &mut graph,
+            &snapshot,
+            "n1",
+            Ok("partial".to_string()),
+            Err(reason),
+            None,
+        );
+        let text = graph.get("n1").unwrap().result.as_deref().unwrap();
+        assert!(text.contains("[failed-with-progress"), "{text}");
+        assert_eq!(graph.get("n1").unwrap().status, Status::Failed);
         let _ = std::fs::remove_dir_all(dir);
     }
 

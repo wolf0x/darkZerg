@@ -20,7 +20,7 @@ services:
       RPI_CODING_AGENT_SESSION_DIR: /data/sessions
       RPI_ORCHESTRATOR_AGENTS_DIR: /data/pi/agent/agents
       RPI_ORCHESTRATOR_GUIDE: "1"
-      RPI_ORCHESTRATOR_STALL_WAVES: "3"
+      RPI_ORCHESTRATOR_STALL_WAVES: "2"
       # 看门狗（deploy/rootfs/usr/local/bin/zerg-watchdog）：
       # 无 rpi 进程 + 健康检查通过 + 最新 goal 仍 active 时，写唤醒消息并重启 rpi-orchestrator。
       ZERG_WATCHDOG_INTERVAL: "60"

@@ -204,10 +204,19 @@ never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
   work — release finished resources, read state, prepare the next task — then
   call `dispatch` again (with `waitSecs`, or without it to wait for the whole
   wave) until every node is settled. Do not spin: poll at most every 30-60s.
-- Two-phase node budget: scout nodes get `maxTurns` 8-12 and `timeoutSeconds`
-  180-300; only after a confirmed lead open a focused exploit node with
-  `maxTurns` 48-64 and `timeoutSeconds` 600-900 (cap 3600). Never let a
-  stalled scout occupy a slot for 15 minutes.
+- Two-phase node budget (mandatory): first send a scout node with `maxTurns`
+  8-12 and `timeoutSeconds` 180-300; only after it confirms a concrete lead
+  open a focused exploit node. Size the exploit node by task complexity:
+  lower-complexity `maxTurns` 36-40 / `timeoutSeconds` 420-480, higher-complexity
+  `maxTurns` 48-56 / `timeoutSeconds` 750-850 (cap 3600). Do not skip the scout
+  phase or launch long-budget exploit nodes on speculative hypotheses; a failed
+  retry keeps or lowers the budget (existing notes are prepended), never inflates
+  it. Never let a stalled scout occupy a slot for 15 minutes.
+- Stall recovery: when `dispatch` returns `STALLED` (consecutive waves with no
+  new `done` node), do not acknowledge and relaunch the same tasks. Change the
+  hypothesis, lower the budget, or switch to a different task, then revise the
+  plan with `plan(action=update/set)` and dispatch again. Do not abandon
+  orchestration to run a long sequence of blocking `bash` calls yourself.
 - Set `role` to match each node's job (`recon`, `exploit`, `verify`, `worker`
   when those definitions exist): the role prompt is prepended and its tool
   allowlist narrows the child.
@@ -237,7 +246,8 @@ Progress notes and continuation:
   any long command), update it at about 80% and again before finishing; a
   missing file fails acceptance even when notes contain progress. To continue
   work that was cut off, `plan` with action=update and
-  `reset` that node (optionally raising `maxTurns`), then `dispatch` again:
+  `reset` that node (keep or lower `maxTurns`, do not inflate a failing budget),
+  then `dispatch` again:
   existing notes and the previous result are prepended to the retried task, so
   the retry resumes instead of starting over.
 - Rejected candidates: if a `rejected.jsonl` (name configurable via
