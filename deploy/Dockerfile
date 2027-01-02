@@ -57,7 +57,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     RPI_CODING_AGENT_SESSION_DIR=/data/sessions \
     RPI_ORCHESTRATOR_AGENTS_DIR=/data/pi/agent/agents \
     RPI_ORCHESTRATOR_GUIDE=1 \
-    RPI_ORCHESTRATOR_STALL_WAVES=2 \
+    RPI_ORCHESTRATOR_STALL_WAVES=3 \
     RPI_OFFLINE=1 \
     MODEL_BASE_URL=http://api.deepseek.com.tsecbench.gw/v1 \
     MODEL_ID=deepseek-flash
@@ -171,6 +171,9 @@ COPY --from=ext-builder /src/target/release/librpi_goal.so /data/pi/agent/extens
 # s6 服务定义 + /data/pi/agent 下的配置与角色定义 + 可选比赛 profile。
 COPY deploy/rootfs/ /
 COPY deploy/profiles/ /data/profiles/
+
+# 后置覆盖，避免改动早期 ENV 层导致 apt/seclists/pip 等大层缓存全部失效
+ENV RPI_ORCHESTRATOR_STALL_WAVES=2
 
 RUN set -eux; \
     chmod 0755 /etc/s6-overlay/s6-rc.d/rpi-orchestrator/run \
