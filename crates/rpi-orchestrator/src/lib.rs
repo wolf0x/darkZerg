@@ -187,7 +187,7 @@ workflow with `bash`.
 
 Concurrency and node budgets (plan/dispatch ONLY — unrelated to the `goal` tool;
 never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
-- Run about 6 nodes in flight (`maxParallel` 4-6), not more, and poll with
+- Run 6-8 nodes in flight (`maxParallel` 6-8, capped by CPU cores), and poll with
   `dispatch(waitSecs=60)`: each finished node is verified and committed to the
   graph at once and its slot is reused, while the main loop keeps the ability
   to re-check state and release finished resources between polls. Match the
