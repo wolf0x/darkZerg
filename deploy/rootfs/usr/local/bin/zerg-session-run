@@ -22,6 +22,11 @@ set -euo pipefail
 : "${RPI_CODING_AGENT_DIR:=/data/pi/agent}"
 : "${RPI_SESSION_ROOT:=/data/sessions}"
 : "${ZERG_SESSIONS:=3}"
+# Without the single-writer arbiter, concurrent sessions would race on the
+# shared workspace; disable extra sessions together with the controller.
+if [[ "${ZERG_CONTROLLER_ENABLE:-1}" == "0" ]]; then
+    ZERG_SESSIONS=1
+fi
 : "${ZERG_SESSION_ID:=s1}"
 : "${RPI_ORCHESTRATOR_AGENTS_DIR:=/data/pi/agent/agents}"
 : "${RPI_ORCHESTRATOR_GUIDE:=1}"

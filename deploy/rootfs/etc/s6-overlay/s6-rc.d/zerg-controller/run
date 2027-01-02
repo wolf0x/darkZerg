@@ -1,3 +1,11 @@
 #!/command/with-contenv bash
 # s6 longrun: single-writer pool arbiter for multi-session runs.
+# ZERG_CONTROLLER_ENABLE=0 disables the arbiter for standalone/closed-book runs:
+# stay alive as an idle process so s6 does not restart-loop and dependent
+# services still start; `zerg-ctl status` then fails, which is the explicit
+# signal for sessions to ignore the pooled protocol and work standalone.
+if [[ "${ZERG_CONTROLLER_ENABLE:-1}" == "0" ]]; then
+    echo "[zerg-controller] disabled (ZERG_CONTROLLER_ENABLE=0)" >&2
+    while :; do sleep 3600; done
+fi
 exec /usr/local/bin/zerg-controller

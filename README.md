@@ -225,7 +225,7 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `ZERG_BOOT_PROMPT_FILE` | `${RPI_WORKSPACE}/BOOT.md` | 首条用户消息来源文件（可被挂载任务提示覆盖） |
 | `ZERG_AUTOSTART` | `1` | `0` 关闭“首次启动自动发送 BOOT.md 首条消息” |
 | `ZERG_AUTO_RESUME` | `1` | `0` 关闭「--continue 且 goal 仍 active/waiting 时自动注入续跑提示」 |
-| `ZERG_SESSION_ID` | `zerg` | 自动启动使用的会话 ID |
+| `ZERG_SESSION_ID` | `s1` | 自动启动使用的会话 ID（`s1`/`s2`/`s3`） |
 | `RPI_LLM_TIMEOUT` | `180` | rpi `--timeout`（LLM API 请求超时，秒；rpi 默认 600） |
 | `RPI_STREAM_IDLE_TIMEOUT` | `60` | rpi `--stream-idle-timeout`（SSE 流静默超时，秒；rpi 默认 300，0 禁用） |
 | `RPI_BASH_TIMEOUT` | `60` | rpi bash 工具默认超时（秒）；模型显式传入的 `timeout` 可覆盖，但受下方硬上限约束 |
@@ -243,6 +243,13 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `ZERG_WATCHDOG_COOLDOWN` | `300` | 两次自动重启的最小间隔（秒） |
 | `ZERG_WATCHDOG_ONCE` | `0` | `1` 只巡检一次后退出（手工验证） |
 | `ZERG_WATCHDOG_LOG` | `$RPI_WORKSPACE/zerg-watchdog.log` | 看门狗日志 |
+| `ZERG_CONTROLLER_ENABLE` | `1` | `0` 禁用唯一仲裁器（s6 服务空转、不监听 `18777`），并把有效 `ZERG_SESSIONS` 收敛为 `1`，退回独立单会话模式；用于无题源队列的自主运行 |
+| `ZERG_SESSIONS` | `3` | 独立 rpi 主 session 数（`s1`/`s2`/`s3`），共享唯一仲裁器 |
+| `ZERG_CONTROLLER_SLOTS` | `8` | 全局在飞节点槽位上限 |
+| `ZERG_CONTROLLER_MAX_ONLINE` | `3` | 同时在线目标容器上限 |
+| `ZERG_CONTROLLER_LEASE_TTL` | `1800` | 题级租约 TTL（秒），超时自动剪枝并释放槽位 |
+| `ZERG_CONTROLLER_WIND_DOWN_SECS` | `2700` | 收尾窗口（秒）；需配合 `ZERG_RUN_DEADLINE_AT` 或 `.zerg/deadline`，`0` 关闭 |
+| `ZERG_RUN_DEADLINE_AT` | 空 | 平台绝对截止（epoch 秒），用于 wind-down；不设则 `wind_down` 恒为 `false` |
 
 扩展加载：`rpi` 启动时自动扫描 `$RPI_CODING_AGENT_DIR/extensions/*.so`，镜像内即 `/data/pi/agent/extensions/{librpi_orchestrator,librpi_goal}.so`。
 

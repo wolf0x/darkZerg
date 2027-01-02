@@ -145,6 +145,25 @@ class WorldTree:
         out.sort(key=lambda x: (x[1], x[0]))
         return out
 
+    def unfruited_detail(self):
+        """Report every goal branch still missing fruits, for status/audit."""
+        done_flags = {}
+        for goal in self.goals.values():
+            tid = goal["task"]
+            done_flags[tid] = max(done_flags.get(tid, 0), int(goal["fruits"]))
+        out = []
+        for gid, goal in self.goals.items():
+            total = max(1, int(goal.get("total_flags") or 1))
+            got = max(0, int(goal.get("fruits") or 0))
+            out.append({
+                "goal": gid, "task": goal["task"], "status": goal.get("status"),
+                "session": goal.get("parent"), "fruits": got,
+                "total_flags": total, "branch_missing": max(0, total - got),
+                "task_missing": max(0, total - done_flags.get(goal["task"], 0)),
+                "reason": goal.get("prune_reason") or goal.get("reason"),
+            })
+        return out
+
     def validate(self):
         nodes = set(self.sessions) | set(self.goals) | set(self.frontiers) | set(self.fruits)
         if len(nodes) != (len(self.sessions) + len(self.goals) + len(self.frontiers) + len(self.fruits)):
@@ -248,6 +267,32 @@ class Arbiter:
                         self.state.setdefault(tid, "pending")
         except Exception:
             pass
+        self._restore_tasks_from_tree()
+
+    def _restore_tasks_from_tree(self):
+        """Rebuild task entries from the tree when no queue covers them.
+
+        Without this, a tree with unfruited branches but no queue.jsonl would
+        return done:true from claim() instead of backtracking to reopen them.
+        """
+        with self.lock:
+            for gid, g in self.tree.goals.items():
+                tid = str(g.get("task") or "").strip()
+                if not tid or tid in self.task_by_id:
+                    continue
+                flags = max(1, int(g.get("total_flags") or 1))
+                task = {
+                    "id": tid,
+                    "title": str(g.get("title") or tid)[:120],
+                    "online": bool(g.get("online", False)),
+                    "flags": flags,
+                    "notes_dir": os.path.join(STATE_DIR, "tasks", tid),
+                }
+                self.tasks.append(task)
+                self.task_by_id[tid] = task
+                done = max((int(x.get("fruits") or 0) for x in self.tree.goals.values()
+                            if x.get("task") == tid), default=0)
+                self.state.setdefault(tid, "done" if done >= flags else "skipped")
 
     def _persist_locked(self):
         payload = {
@@ -366,14 +411,14 @@ class Arbiter:
                     break
                 return self._lease_locked(sid, tid)
             if (RESCAN and self.rescans < MAX_RESCANS and
-                    all(v in ("done", "skipped", "pruned") for v in self.state.values())):
+                    not any(v == "pending" for v in self.state.values())):
                 active_tasks = {r["task"] for r in self.leases.values()}
                 for missing, tid, old_gid in self.tree.unfruited_candidates():
                     if tid in active_tasks or tid not in self.task_by_id:
                         continue
                     task = self.task_by_id[tid]
                     if task["online"] and (online >= MAX_ONLINE or down):
-                        break
+                        continue
                     self.rescans += 1
                     self.emit_locked({
                         "type": "unfruited_scan", "session": sid, "task": tid,
@@ -436,6 +481,7 @@ class Arbiter:
                 "goals": len(self.tree.goals), "fruits": len(self.tree.fruits),
                 "pruned": sum(1 for g in self.tree.goals.values()
                               if g["status"] == "pruned"),
+                "unfruited": self.tree.unfruited_detail(),
                 "wind_down": self.wind_down(),
                 "remaining_secs": self.remaining_secs(),
                 "effective_lease_ttl": self.effective_ttl(),
@@ -513,4 +559,7 @@ def serve():
 
 
 if __name__ == "__main__":
+    if os.environ.get("ZERG_CONTROLLER_ENABLE", "1") == "0":
+        print("[zerg-controller] disabled (ZERG_CONTROLLER_ENABLE=0)", file=sys.stderr)
+        raise SystemExit(0)
     serve()

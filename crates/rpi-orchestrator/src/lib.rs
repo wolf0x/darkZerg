@@ -268,8 +268,10 @@ Progress notes and continuation:
   `[rejected candidates]`; have submissions append rejected candidates there
   so retries and sibling nodes do not resubmit them.
 
-Pooled session protocol (active only when `zerg-ctl status` succeeds; otherwise
-ignore this section and work as a standalone session):
+Pooled session protocol (active only when `zerg-ctl status` succeeds, meaning
+the arbiter is enabled and listening; if it fails, e.g.
+ZERG_CONTROLLER_ENABLE=0, ignore this section and work as a standalone
+session):
 - This run is one of several independent sessions sharing one arbiter. Do not
   choose tasks yourself: call `zerg-ctl claim <session>` first. A claim returns
   a task lease, `notes_dir`, `total_flags` and `slot_budget`.
@@ -470,6 +472,7 @@ mod tests {
         assert!(GUIDE_SECTION.contains("zerg-ctl complete"));
         assert!(GUIDE_SECTION.contains("zerg-ctl release"));
         assert!(GUIDE_SECTION.contains("plan(action=replace)"));
+        assert!(GUIDE_SECTION.contains("ZERG_CONTROLLER_ENABLE=0"));
     }
 
     #[test]
