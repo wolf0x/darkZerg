@@ -34,6 +34,8 @@ const RESULT_PREPEND_BYTES: usize = 1_200;
 const NOTES_FAILURE_BYTES: usize = 1_800;
 /// How much of a node's sibling result file is returned to the parent.
 const RESULT_FILE_BYTES: usize = 1_800;
+/// Stdout placeholder emitted by the child CLI when it produced no final text.
+const CHILD_EMPTY_REPORT: &str = "[child exited successfully without a final text report]";
 /// Env var: name of the per-node result file written next to its notes file.
 /// Must be a bare file name; unset/blank/unsafe values fall back to the default.
 const RESULT_FILE_ENV: &str = "RPI_ORCHESTRATOR_RESULT_FILE";
@@ -246,12 +248,11 @@ fn prepare_outcome(
     cwd: Option<&Path>,
 ) -> (Result<String, String>, Result<(), String>) {
     let spec = snapshot.get(id);
-    // Read back the child's result file (next to its notes file) so the parent
-    // sees a conclusion even when the child's stdout was empty.
-    let notes = spec.and_then(|node| resolve_notes_path(node.notes_file.as_deref(), cwd));
+    // The bounded result-file appendix is attached by `apply_node_outcome`
+    // AFTER `summarize`, so it is never truncated by the main text's byte cap.
     let outcome = match outcome {
-        Ok(text) => Ok(attach_result_file(text, notes.as_deref())),
-        Err(err) => Err(attach_result_file(err, notes.as_deref())),
+        Ok(text) => Ok(text),
+        Err(err) => Err(err),
     };
     let verified = match &outcome {
         Ok(_) => verify_node(
@@ -291,20 +292,32 @@ fn apply_node_outcome(
     let Some(node) = graph.get_mut(id) else {
         return;
     };
+    let appendix = result_file_appendix(notes.as_deref());
     match (outcome, verified) {
         (Ok(text), Ok(())) => {
             node.status = Status::Done;
-            node.result = Some(summarize(&text));
+            let main = if text.trim() == CHILD_EMPTY_REPORT {
+                String::new()
+            } else {
+                summarize(&text)
+            };
+            node.result = Some(format!("{main}{appendix}"));
         }
         (Ok(text), Err(reason)) => {
             node.status = Status::Failed;
             let base = summarize(&format!("{reason}\n---\n{text}"));
-            node.result = Some(format!("{base}{}", failure_notes_block(notes.as_deref())));
+            node.result = Some(format!(
+                "{base}{}{appendix}",
+                failure_notes_block(notes.as_deref())
+            ));
         }
         (Err(error), _) => {
             node.status = Status::Failed;
             let base = summarize(&error);
-            node.result = Some(format!("{base}{}", failure_notes_block(notes.as_deref())));
+            node.result = Some(format!(
+                "{base}{}{appendix}",
+                failure_notes_block(notes.as_deref())
+            ));
         }
     }
 }
@@ -902,21 +915,16 @@ fn rejected_file_path(notes_abs: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Append the bounded tail of a node's result file when present. Replaces the
-/// empty-stdout placeholder so the parent gets the child's own conclusion.
-fn attach_result_file(text: String, notes_abs: Option<&Path>) -> String {
+/// Bounded `[result file]` appendix attached after the main text is summarized
+/// so a turn-limited, timed-out or failed child's conclusion survives intact.
+fn result_file_appendix(notes_abs: Option<&Path>) -> String {
     let Some(path) = result_file_path(notes_abs) else {
-        return text;
+        return String::new();
     };
     let Some(content) = read_notes_tail(&path, RESULT_FILE_BYTES) else {
-        return text;
+        return String::new();
     };
-    const PLACEHOLDER: &str = "[child exited successfully without a final text report]";
-    if text.trim() == PLACEHOLDER {
-        format!("[result file] {}\n{content}", path.display())
-    } else {
-        format!("{text}\n\n[result file] {}\n{content}", path.display())
-    }
+    format!("\n\n[result file] {}\n{content}", path.display())
 }
 
 /// Text appended to a failed node's result: the notes tail, or a marker that
@@ -1261,25 +1269,45 @@ mod tests {
     }
 
     #[test]
-    fn result_file_is_read_back_and_replaces_empty_placeholder() {
+    fn result_file_appendix_survives_summary_cap_and_failure() {
         let dir = temp_notes_dir("result-file");
         let notes = dir.join("NOTES.md");
         let result = dir.join("RESULT.md");
         std::fs::write(&result, "outcome: partial\nnext: check cert v2\n").unwrap();
-        let placeholder = "[child exited successfully without a final text report]".to_string();
-        let attached = attach_result_file(placeholder, Some(&notes));
-        assert!(attached.contains("[result file]"), "{attached}");
-        assert!(attached.contains("next: check cert v2"), "{attached}");
-        assert!(
-            !attached.contains("without a final text report"),
-            "{attached}"
+        let mut graph = Graph::from_nodes_value(&serde_json::json!([
+            {"id": "n1", "task": "solve X", "notesFile": notes.to_string_lossy()}
+        ]))
+        .unwrap();
+        let snapshot = graph.clone();
+
+        // A long error (turn/time limit plus transport detail) used to push the
+        // appended RESULT.md past summarize's byte cap.
+        apply_node_outcome(
+            &mut graph,
+            &snapshot,
+            "n1",
+            Err("x".repeat(RESULT_SUMMARY_BYTES + 500)),
+            Ok(()),
+            None,
         );
-        let with_text = attach_result_file("done".into(), Some(&notes));
-        assert!(with_text.starts_with("done"));
-        assert!(with_text.contains("check cert v2"));
-        let _ = std::fs::remove_file(&result);
-        assert_eq!(attach_result_file("done".into(), Some(&notes)), "done");
-        assert_eq!(attach_result_file("done".into(), None), "done");
+        let text = graph.get("n1").unwrap().result.as_deref().unwrap();
+        assert!(text.contains("[result file]"), "{text}");
+        assert!(text.contains("next: check cert v2"), "{text}");
+        assert_eq!(graph.get("n1").unwrap().status, Status::Failed);
+
+        apply_node_outcome(
+            &mut graph,
+            &snapshot,
+            "n1",
+            Ok(CHILD_EMPTY_REPORT.to_string()),
+            Ok(()),
+            None,
+        );
+        let text = graph.get("n1").unwrap().result.as_deref().unwrap();
+        assert!(!text.contains("without a final text report"), "{text}");
+        assert!(text.contains("next: check cert v2"), "{text}");
+        assert_eq!(graph.get("n1").unwrap().status, Status::Done);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
