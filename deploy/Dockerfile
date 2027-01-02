@@ -196,6 +196,7 @@ RUN set -eux; \
     test -f /data/profiles/tsecbench/tsec_task.md; \
     test -f /data/profiles/tsecbench/tsec_submit.py; \
     test -f /data/profiles/tsecbench/tsec_verify.py; \
+    test -f /data/profiles/tsecbench/bench_snapshot.py; \
     test -f /data/profiles/tsecbench/playbooks/apk.md; \
     rpi --version
 

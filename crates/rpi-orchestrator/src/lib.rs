@@ -187,11 +187,16 @@ workflow with `bash`.
 
 Concurrency and node budgets (plan/dispatch ONLY — unrelated to the `goal` tool;
 never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
-- Keep waves small: 3-4 independent nodes in flight and `maxParallel` 3-4, then
-  return to the main loop after each wave to re-check state, release finished
-  resources and pick the next tasks. Several workers can explore different
-  hypotheses in parallel, but a large multi-thousand-second wave locks the
-  parent out of scheduling decisions.
+- Run about 6 nodes in flight (`maxParallel` 4-6), not more, and poll with
+  `dispatch(waitSecs=60)`: each finished node is verified and committed to the
+  graph at once and its slot is reused, while the main loop keeps the ability
+  to re-check state and release finished resources between polls. Match the
+  count to what can actually be used rather than the node limit: jobs that
+  share mutable state (one target, one repo, one service) get one writer at a
+  time, while read-only, analysis, or local/offline jobs fill the remaining
+  slots. Keep CPU-heavy jobs (scans, brute force, decompilers) to about 2 at a
+  time; beyond roughly one node per core more slots add contention, not
+  throughput.
 - `dispatch` accepts `waitSecs` (0-600). With it the call returns after at most
   that many seconds with the nodes finished so far while the rest keep running
   in the background; each finished node is verified and written to the graph as
@@ -230,7 +235,12 @@ Progress notes and continuation:
   first. To continue work that was cut off, `plan` with action=update and
   `reset` that node (optionally raising `maxTurns`), then `dispatch` again:
   existing notes and the previous result are prepended to the retried task, so
-  the retry resumes instead of starting over."#;
+  the retry resumes instead of starting over.
+- Rejected candidates: if a `rejected.jsonl` (name configurable via
+  `RPI_ORCHESTRATOR_REJECTED_FILE`) exists next to a node's notes directory or
+  up to two levels above it, its tail is prepended to the child task as
+  `[rejected candidates]`; have submissions append rejected candidates there
+  so retries and sibling nodes do not resubmit them."#;
 
 /// Tri-state read of [`GUIDE_ENV`]: `Some(true)` force on, `Some(false)` force
 /// off, `None` means "decide from the goal state".

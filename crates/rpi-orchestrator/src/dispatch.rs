@@ -38,6 +38,13 @@ const RESULT_FILE_BYTES: usize = 1_800;
 /// Must be a bare file name; unset/blank/unsafe values fall back to the default.
 const RESULT_FILE_ENV: &str = "RPI_ORCHESTRATOR_RESULT_FILE";
 const DEFAULT_RESULT_FILE: &str = "RESULT.md";
+/// Env var: file listing candidates already rejected by the grader. Resolved
+/// next to a node's notes file or up to two directories above it so sibling
+/// nodes and retries on the same resource see the same list.
+const REJECTED_FILE_ENV: &str = "RPI_ORCHESTRATOR_REJECTED_FILE";
+const DEFAULT_REJECTED_FILE: &str = "rejected.jsonl";
+/// How much of the rejected-candidate list is prepended to a node's task.
+const REJECTED_PREPEND_BYTES: usize = 800;
 /// Fallback verification budget when a node somehow has no timeout (never in
 /// practice: `Node::from_value` clamps every node to at least
 /// `MIN_TIMEOUT_SECS`).
@@ -803,6 +810,15 @@ fn child_task(node: &Node, notes_abs: Option<&Path>) -> String {
             ));
         }
     }
+    if let Some(rejected_path) = rejected_file_path(Some(path)) {
+        if let Some(rejected) = read_notes_tail(&rejected_path, REJECTED_PREPEND_BYTES) {
+            out.push_str(&format!(
+                "[rejected candidates] {} lists candidates already rejected by the grader; do not \
+                 submit or retry them — look for a different path instead:\n{rejected}\n---\n\n",
+                rejected_path.display()
+            ));
+        }
+    }
     let shown = path.display();
     out.push_str(&format!(
         "[progress notes] Append 1-3 lines to {shown} after each step: confirmed findings, \
@@ -848,6 +864,42 @@ fn result_file_name_from(raw: Option<&str>) -> String {
 /// Path of the sibling result file next to a node's notes file.
 fn result_file_path(notes_abs: Option<&Path>) -> Option<PathBuf> {
     Some(notes_abs?.parent()?.join(result_file_name()))
+}
+
+/// Configured rejected-candidate file name (bare, never a path).
+fn rejected_file_name() -> String {
+    let raw = std::env::var(REJECTED_FILE_ENV).ok();
+    let candidate = raw.unwrap_or_default();
+    rejected_file_name_from(Some(&candidate))
+}
+
+fn rejected_file_name_from(raw: Option<&str>) -> String {
+    let candidate = raw.unwrap_or("").trim();
+    let safe = !candidate.is_empty()
+        && candidate != "."
+        && candidate != ".."
+        && !candidate.contains(['/', '\\']);
+    if safe {
+        candidate.to_string()
+    } else {
+        DEFAULT_REJECTED_FILE.to_string()
+    }
+}
+
+/// Find the shared rejected-candidate file: the configured name in the notes
+/// file's directory or up to two levels above it (for per-resource and
+/// per-node layouts). Returns `None` when no such file exists.
+fn rejected_file_path(notes_abs: Option<&Path>) -> Option<PathBuf> {
+    let name = rejected_file_name();
+    let mut dir = notes_abs?.parent();
+    for _ in 0..3 {
+        let candidate = dir?.join(&name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir?.parent();
+    }
+    None
 }
 
 /// Append the bounded tail of a node's result file when present. Replaces the
@@ -1266,6 +1318,51 @@ mod tests {
         assert!(first.contains(&fresh.display().to_string()), "{first}");
         assert!(first.contains("at most 8 model turns"), "{first}");
         assert!(first.ends_with("solve Y"), "{first}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_task_prepends_shared_rejected_candidates() {
+        let dir = temp_notes_dir("rejected");
+        let task_dir = dir.join("task");
+        let node_dir = task_dir.join("n1");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let rejected = task_dir.join("rejected.jsonl");
+        std::fs::write(
+            &rejected,
+            "{\"flag\":\"flag{guess-one}\",\"correct_flag_count\":0}\n\
+             {\"flag\":\"flag{guess-two}\",\"correct_flag_count\":0}\n",
+        )
+        .unwrap();
+        let notes = node_dir.join("NOTES.md");
+        let node = Node::from_value(&serde_json::json!({"id":"n1","task":"solve Z"})).unwrap();
+
+        let composed = child_task(&node, Some(&notes));
+        assert!(composed.contains("[rejected candidates]"), "{composed}");
+        assert!(composed.contains("flag{guess-two}"), "{composed}");
+        assert!(composed.contains("do not submit or retry"), "{composed}");
+        assert!(composed.ends_with("solve Z"), "{composed}");
+
+        // A notes file in an unrelated tree gets no rejected block.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let plain = child_task(&node, Some(&other.join("n.md")));
+        assert!(!plain.contains("[rejected candidates]"), "{plain}");
+
+        // Custom name via the resolver; unsafe values fall back to the default.
+        assert_eq!(
+            rejected_file_name_from(Some(" DENIED.txt ")),
+            "DENIED.txt".to_string()
+        );
+        assert_eq!(
+            rejected_file_name_from(Some("../x")),
+            DEFAULT_REJECTED_FILE.to_string()
+        );
+        assert_eq!(
+            rejected_file_name_from(Some("")),
+            DEFAULT_REJECTED_FILE.to_string()
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

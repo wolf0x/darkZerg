@@ -138,10 +138,12 @@ docker compose -f deploy/docker-compose.yml exec zerg-ctf \
 - `dispatch`: 一次推进一波（wave）就绪节点，批大小 `maxParallel`（1..16，默认 4）；每个子进程：
   `rpi -p --no-session --exclude-tools subagent,plan,dispatch,delegate_task,ask_user,goal,goal_complete,goal_blocked,goal_wait [--tools <role 白名单>] [--provider .. --model ..]`，
   环境变量 `RPI_MAX_TURNS_PER_RUN=<node.maxTurns>`（1..64，默认 8），墙钟超时（10..3600s，默认 300），取消/超时 kill 整个进程组。
-- **轻量并发优势**：rpi 以 Rust 实现，单个子进程常驻内存很小，`maxParallel` 上限 16（默认 4）的宿主机内存开销可控；实际并发上限主要来自目标隔离、外部资源槽位与模型网关吞吐，而非本机内存。默认引导语取保守的小波（3–4 节点、`maxParallel` 3–4）以保证主控每波都能回到决策循环；任务需要更大并发时由模型显式传 `maxParallel` 或由 profile 覆盖引导语，代码不做硬限制。
+- **轻量并发优势**：rpi 以 Rust 实现，单个子进程常驻内存很小，`maxParallel` 上限 16（默认 4）的宿主机内存开销可控；实际并发上限主要来自目标隔离、外部资源槽位与模型网关吞吐，而非本机内存。默认引导语取约 6 个槽位（`maxParallel` 4–6），并提示：共享可变状态的资源一次只给 1 个写者、只读/离线任务填满其余槽位、CPU 重工具同时不超过约 2 个；超过约每核 1 个节点只会增加争抢。任务需要更大并发时由模型显式传 `maxParallel` 或由 profile 覆盖引导语，代码不做硬限制。
 - **轮询式派发（`waitSecs`）**：`dispatch(waitSecs=N)`（0..600）最多阻塞 N 秒后返回「已结束节点 + 仍在跑节点」的部分结果；子节点在后台继续跑，结束即验收写图、槽位立刻交给下一个排队节点（并发上限由 `maxParallel` 控制，信号量实现，无 chunk 屏障）。下一次 `dispatch`（带或不带 `waitSecs`；不带则等整波结束）继续收取剩余结果；**主代理可在两次轮询之间调用其他工具**（关闭已通关资源、读状态、准备下一题）。取消该工具调用会同时取消在飞子进程；会话切换、注册销毁也会取消在飞波次。不传 `waitSecs` 时保持同步整波语义。
 - **进度笔记与续跑**：节点可声明 `notesFile`（省略时默认 `.rpi/orchestrator-notes/<id>.md`）。dispatch 把该路径写进子代理任务（要求每步追加 1–3 行）；文件已有内容时自动取尾部（≤3000 字节）前置为 `[resume notes]` 续跑上下文；节点失败时把笔记尾部（≤1800 字节）附在失败结果里回传主控。`reset` 同一节点后重派即自动续跑。
 - **结果文件回传与轮数预算**：子代理任务末尾附带 `[result file] <路径>` 指令，写明该节点的 `maxTurns` 预算、约 80% 时停止探索并落盘、结束（成功/阻塞/将耗尽轮数）前必须覆盖写结果文件；`dispatch` 自动读取其尾部（≤1800 字节）并附到节点结果，stdout 为空占位（`[child exited successfully without a final text report]`）时直接替换为结果文件内容。文件名默认 `RESULT.md`，可用 `RPI_ORCHESTRATOR_RESULT_FILE` 改写（仅接受纯文件名，含路径分隔符回退默认）。重试/续跑时已有结果文件尾部（≤1200 字节）以 `[resume result]` 前置到任务，避免重复已被证伪的路径。
+- **已否决候选前置**：从节点 notes 目录向上最多两级查找 `rejected.jsonl`（可用 `RPI_ORCHESTRATOR_REJECTED_FILE` 改纯文件名），存在则把尾部（≤800 字节）以 `[rejected candidates]` 前置到节点任务，同题兄弟节点与续跑都不会重复提交已被判错的候选。
+- **运行数据采集（tsecbench profile）**：`bench_snapshot.py` 每 60 秒把平台 `correct_flag_count`/容器状态追加到 `/data/workspace/.bench/snapshots.jsonl`（由 BOOT 指示后台启动）；赛后用仓库 `scripts/bench_report.py <容器数据目录>` 生成吞吐、效率、并发、长工具占比与判定表。
 - **逐节点验收**：子进程退出码 0 之后，若声明 `expectFile` 则检查文件存在；若声明 `verify` 则执行命令并要求 exit 0；不满足标记 `failed`。`failed` 的下游传递性 `skipped`。
 - **无进展检测**：ready set 为空但仍有 `pending` 节点 → 返回 `no progress` 错误，不空转。
 - **停滞检测（本项目新增，SDD §4.3 / 阶段二）**：连续 `RPI_ORCHESTRATOR_STALL_WAVES` 波（默认 3，`0` 关闭）没有新增 `done` 节点 → 注入 `STALLED` 通知；后续 `dispatch` 返回错误，直到：
