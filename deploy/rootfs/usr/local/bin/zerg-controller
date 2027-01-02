@@ -41,10 +41,26 @@ MAX_PER_SESSION = max(1, int(os.environ.get("ZERG_CONTROLLER_SESSION_SLOTS", str
 LEASE_TTL = max(5, int(os.environ.get("ZERG_CONTROLLER_LEASE_TTL", "1800") or 1800))
 RESCAN = os.environ.get("ZERG_CONTROLLER_RESCAN", "1") != "0"
 MAX_RESCANS = max(0, int(os.environ.get("ZERG_CONTROLLER_MAX_RESCANS", "3") or 3))
+# Wind-down: absolute deadline from env or a one-line epoch file written at run start.
+# Without a deadline, wind-down stays disabled (never guess from process start time).
+WIND_DOWN_SECS = max(0, int(os.environ.get("ZERG_CONTROLLER_WIND_DOWN_SECS", "2700") or 0))
+DEADLINE_FILE = os.environ.get("ZERG_CONTROLLER_DEADLINE_FILE", os.path.join(STATE_DIR, "deadline"))
+ENV_DEADLINE = int(os.environ.get("ZERG_RUN_DEADLINE_AT", "0") or 0)
 
 
 def now_ms():
     return int(time.time() * 1000)
+
+
+def configured_deadline():
+    if ENV_DEADLINE > 0:
+        return ENV_DEADLINE
+    try:
+        with open(DEADLINE_FILE, "r", encoding="utf-8") as fh:
+            value = fh.read().strip()
+        return int(float(value)) if value else 0
+    except (OSError, ValueError):
+        return 0
 
 
 class WorldTree:
@@ -171,6 +187,29 @@ class Arbiter:
         self.sweeper = threading.Thread(target=self._sweep_loop, daemon=True)
         self.sweeper.start()
 
+    @staticmethod
+    def deadline_at():
+        return configured_deadline()
+
+    @classmethod
+    def remaining_secs(cls):
+        deadline = cls.deadline_at()
+        return None if deadline <= 0 else deadline - int(time.time())
+
+    @classmethod
+    def wind_down(cls):
+        rem = cls.remaining_secs()
+        return WIND_DOWN_SECS > 0 and rem is not None and rem <= WIND_DOWN_SECS
+
+    @classmethod
+    def effective_ttl(cls):
+        if not cls.wind_down():
+            return LEASE_TTL
+        rem = cls.remaining_secs()
+        if rem <= 0:
+            return 0
+        return min(LEASE_TTL, max(60, rem - 600))
+
     def _load_state(self):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as fh:
@@ -240,8 +279,9 @@ class Arbiter:
             time.sleep(0.5)
             with self.lock:
                 now = now_ms()
+                ttl = self.effective_ttl()
                 expired = [lid for lid, rec in list(self.leases.items())
-                           if now - rec["t"] > LEASE_TTL * 1000]
+                           if now - rec["t"] >= ttl * 1000]
                 for lid in expired:
                     self._expire_locked(lid, "ttl")
 
@@ -307,13 +347,20 @@ class Arbiter:
                         "goal": self.tree.lease_to_goal.get(lid)}
             if self.used_slots_locked() >= CAP:
                 return {"done": False, "wait": True, "reason": "slots_full"}
+            down = self.wind_down()
+            if down and (self.leases or not any(
+                    not t["online"] and self.state.get(t["id"]) == "pending"
+                    for t in self.tasks)):
+                return {"done": False, "wait": True, "reason": "wind_down",
+                        "remaining_secs": self.remaining_secs(),
+                        "effective_lease_ttl": self.effective_ttl()}
             free = CAP - self.used_slots_locked()
             online = self.online_used_locked()
             for task in self.tasks:
                 tid = task["id"]
                 if self.state.get(tid) != "pending":
                     continue
-                if task["online"] and online >= MAX_ONLINE:
+                if task["online"] and (online >= MAX_ONLINE or down):
                     continue
                 if free < 1:
                     break
@@ -325,7 +372,7 @@ class Arbiter:
                     if tid in active_tasks or tid not in self.task_by_id:
                         continue
                     task = self.task_by_id[tid]
-                    if task["online"] and online >= MAX_ONLINE:
+                    if task["online"] and (online >= MAX_ONLINE or down):
                         break
                     self.rescans += 1
                     self.emit_locked({
@@ -389,6 +436,10 @@ class Arbiter:
                 "goals": len(self.tree.goals), "fruits": len(self.tree.fruits),
                 "pruned": sum(1 for g in self.tree.goals.values()
                               if g["status"] == "pruned"),
+                "wind_down": self.wind_down(),
+                "remaining_secs": self.remaining_secs(),
+                "effective_lease_ttl": self.effective_ttl(),
+                "deadline_at": self.deadline_at(),
             }
 
 
@@ -454,8 +505,10 @@ def serve():
                 fh.write(str(server.server_address[1]))
         except OSError:
             pass
-    print("[zerg-controller] listening on %s:%d cap=%d online<=%d queue=%s" %
-          (HOST, PORT, CAP, MAX_ONLINE, QUEUE_FILE), flush=True)
+    print("[zerg-controller] listening on %s:%d cap=%d online<=%d queue=%s "
+          "wind_down_secs=%d deadline=%d" %
+          (HOST, PORT, CAP, MAX_ONLINE, QUEUE_FILE, WIND_DOWN_SECS,
+           Arbiter.deadline_at()), flush=True)
     server.serve_forever()
 
 
