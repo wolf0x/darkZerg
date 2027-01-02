@@ -31,7 +31,7 @@ const NOTES_PREPEND_BYTES: usize = 3_000;
 /// How much of an earlier result file is prepended to a retried node's task.
 const RESULT_PREPEND_BYTES: usize = 1_200;
 /// How much of a failed node's notes file is returned to the parent.
-const NOTES_FAILURE_BYTES: usize = 1_800;
+const NOTES_FAILURE_BYTES: usize = 3_000;
 /// How much of a node's sibling result file is returned to the parent.
 const RESULT_FILE_BYTES: usize = 1_800;
 /// Stdout placeholder emitted by the child CLI when it produced no final text.
@@ -841,12 +841,15 @@ fn child_task(node: &Node, notes_abs: Option<&Path>) -> String {
     ));
     if let Some(result_path) = result_path.as_deref() {
         out.push_str(&format!(
-            "[result file] This run allows at most {} model turns. Before you finish for any \
-             reason (done, blocked, or about to run out of turns) write {} (overwrite, do not \
-             append): outcome (done / partial / blocked); concrete results with evidence for \
-             each claim; artifact paths; and up to 3 next hypotheses if unfinished. When you have \
-             used about 80% of the turn budget, stop exploring and write it. The parent reads it \
-             automatically.\n\n",
+            "[result file] This run allows at most {} model turns. Write {} EARLY: as soon as \
+             you have used about 60% of the turn budget (or before any long/expensive command), \
+             write an initial version (overwrite, do not append); update it again at about 80% \
+             of the turn budget and once more right before finishing. Even if blocked, timed out, \
+             or out of turns, it must contain outcome (done / partial / blocked), concrete \
+             results with evidence for each claim, artifact paths, and up to 3 next hypotheses \
+             if unfinished. Never finish without this file: the parent's acceptance requires it \
+             and a missing file fails the whole node even if your notes hold progress. The parent \
+             reads it automatically.\n\n",
             node.max_turns,
             result_path.display()
         ));
@@ -1330,6 +1333,11 @@ mod tests {
         assert!(composed.contains("at most 24 model turns"), "{composed}");
         assert!(
             composed.contains("about 80% of the turn budget"),
+            "{composed}"
+        );
+        assert!(
+            composed.contains("about 60% of the turn budget")
+                && composed.contains("Never finish without this file"),
             "{composed}"
         );
         assert!(composed.ends_with("solve X"), "{composed}");

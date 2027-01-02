@@ -18,8 +18,14 @@ set -euo pipefail
 : "${RPI_ORCHESTRATOR_AGENTS_DIR:=/data/pi/agent/agents}"
 : "${RPI_ORCHESTRATOR_GUIDE:=1}"
 : "${RPI_WORKSPACE:=/data/workspace}"
+# Default bash timeout (rpi-cli reads RPI_BASH_TIMEOUT) and the hard wall-time
+# cap enforced by /usr/local/bin/zerg-bash (settings.json shellPath) even when
+# the model passes a larger timeout argument.
+: "${RPI_BASH_TIMEOUT:=60}"
+: "${ZERG_BASH_HARD_LIMIT:=90}"
 export RPI_CODING_AGENT_DIR RPI_CODING_AGENT_SESSION_DIR \
-       RPI_ORCHESTRATOR_AGENTS_DIR RPI_ORCHESTRATOR_GUIDE
+       RPI_ORCHESTRATOR_AGENTS_DIR RPI_ORCHESTRATOR_GUIDE \
+       RPI_BASH_TIMEOUT ZERG_BASH_HARD_LIMIT
 
 mkdir -p "${RPI_CODING_AGENT_SESSION_DIR}" "${RPI_WORKSPACE}"
 cd "${RPI_WORKSPACE}"

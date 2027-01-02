@@ -224,9 +224,10 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `ZERG_BOOT_PROMPT` | 空 | 首条用户消息文本（最高优先级，覆盖 BOOT.md） |
 | `ZERG_BOOT_PROMPT_FILE` | `${RPI_WORKSPACE}/BOOT.md` | 首条用户消息来源文件（可被挂载任务提示覆盖） |
 | `ZERG_AUTOSTART` | `1` | `0` 关闭“首次启动自动发送 BOOT.md 首条消息” |
-| `ZERG_AUTO_RESUME` | `1` | `0` 关闭“--continue 且 goal active 时自动注入续跑提示” |
-| `ZERG_SESSION_ID` | `zerg` | 自动启动使用的会话 ID |
 | `ZERG_AUTO_RESUME` | `1` | `0` 关闭「--continue 且 goal 仍 active/waiting 时自动注入续跑提示」 |
+| `ZERG_SESSION_ID` | `zerg` | 自动启动使用的会话 ID |
+| `RPI_BASH_TIMEOUT` | `60` | rpi bash 工具默认超时（秒）；模型显式传入的 `timeout` 可覆盖，但受下方硬上限约束 |
+| `ZERG_BASH_HARD_LIMIT` | `90` | `/usr/local/bin/zerg-bash`（settings.json `shellPath`）的墙钟硬上限（秒），对所有主/子代理生效，禁止单条命令长时间阻塞主循环 |
 | `ZERG_MODEL_GATE` | `1` | `0` 关闭模型通道熔断，回退固定节流 |
 | `ZERG_MODEL_GATE_FAILS` | `3` | 连续 transport 失败达到该值即熔断（watchdog 停手，run 脚本退避+探测后恢复） |
 | `ZERG_MODEL_GATE_MAX` | `600` | 熔断退避窗口上限（秒）；`ZERG_MODEL_GATE_BASE` 默认 120 起步 |

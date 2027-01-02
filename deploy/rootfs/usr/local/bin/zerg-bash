@@ -1,0 +1,10 @@
+#!/bin/sh
+# rpi bash tool shell wrapper (referenced by settings.json shellPath).
+# Enforces a hard wall-time cap on every bash tool call regardless of the
+# `timeout` argument supplied by the model. Long-running jobs must be started
+# in the background and polled with bounded checks.
+if [ "$1" != "-c" ]; then
+    exec /bin/bash "$@"
+fi
+limit="${ZERG_BASH_HARD_LIMIT:-90}"
+exec timeout -k 5 "$limit" /bin/bash -c "$2"

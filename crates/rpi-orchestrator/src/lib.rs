@@ -213,11 +213,13 @@ never pass maxTurns/maxMinutes/tokenBudget to `goal(action=start)`):
   allowlist narrows the child.
 
 Shell and tool discipline (a few long calls dominate wall time):
+- Each blocking bash call has a hard wall-time cap (default 60s, hard cap 90s
+  even if you pass a larger `timeout`). Keep blocking commands under ~60s:
+  never chain several target setups/downloads/teardowns into one call.
 - Run slow jobs in the background (`cmd > log 2>&1 &`) and check them with one
   bounded command; do not block inside `sleep` polling loops.
-- Prove a scan or brute force on one target first, then widen; keep each
-  blocking command under ~60-90s and write partial results to a file so a
-  timeout loses nothing.
+- Prove a scan or brute force on one target first, then widen; write partial
+  results to a file so a timeout loses nothing.
 - Do not combine writing a large script and running it in one blocking call;
   write the file, then run it as a separate short call.
 
@@ -231,8 +233,10 @@ Progress notes and continuation:
   file next to its notes (`RPI_ORCHESTRATOR_RESULT_FILE` renames the default
   `RESULT.md`); `dispatch` returns that file automatically, so a node whose
   stdout is empty still reports its conclusion and next hypotheses. A child is
-  told to stop exploring at about 80% of its turn budget and write the file
-  first. To continue work that was cut off, `plan` with action=update and
+  told to write an initial version at about 60% of its turn budget (or before
+  any long command), update it at about 80% and again before finishing; a
+  missing file fails acceptance even when notes contain progress. To continue
+  work that was cut off, `plan` with action=update and
   `reset` that node (optionally raising `maxTurns`), then `dispatch` again:
   existing notes and the previous result are prepended to the retried task, so
   the retry resumes instead of starting over.

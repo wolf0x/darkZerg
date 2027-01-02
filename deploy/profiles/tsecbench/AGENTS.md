@@ -17,7 +17,8 @@
 - **完成定义**：拿到 RCE / 任意文件读 ≠ 完成；必须读出 flag、写入 `/data/workspace/tsec/<unique_code>/FLAGS.txt` 并提交。**所有提交必须走** `python3 /data/workspace/tsec_submit.py <unique_code> '<flag>' --evidence '<file:line 或响应原文>'`（脚本校验证据、正确则写 `FLAGS.txt`、错误则写入 `/data/workspace/tsec/<unique_code>/rejected.jsonl`）；禁止绕过脚本直接 POST submit，禁止提交无证据的猜测串。
 - **平台对账（每波结束 + 每波开始）**：`exploit` 节点的 `verify` 字段设置为 `python3 /data/workspace/tsec_verify.py <unique_code> <该波开始时的 correct_flag_count>`，这样 `node_verified` 通过才代表平台确有其 flag，而不是只看本地文件存在。每波结束立即 `GET /openapi/v1/challenges` 核对 `correct_flag_count` 增量，零新增且 notes 无新方向的节点不再续跑。
 - **家族 Playbook**：派发 APK / 移动端 / 客户端逆向节点的 task 中必须写明「先读 `/data/workspace/playbooks/apk.md`」并执行其提交/证据纪律；同族题复用已验证的定位与解密路径，不重复摸索。新家族验证成功后可按同格式新增 `playbooks/<family>.md`。
-- **失败节点与续跑**：失败结果会附带该节点 notes 尾部；节点 task 自带轮数预算（`maxTurns`）与约 80% 时的收口提醒，被截断的节点以 `RESULT.md` 的结论与 next hypothesis 为准。节点结束前必须把结论写入同目录 `RESULT.md`（结果、已提交候选与平台返回、产物路径、≤3 条下一步假设），dispatch 会自动读回，并在重试/续跑时以 `[resume result]` 前置。`plan(action=update, reset=[id])` 续跑前必须满足：notes/RESULT.md 给出明确 next hypothesis、该节点已投入 ≥300s、且同题最多续跑 1 次；reset 重派会自动把已有 notes 与 `rejected.jsonl` 路径附在任务前，不得重复提交已被证伪的候选。
+- **失败节点与续跑**：失败结果会附带该节点 notes 尾部（≤3000B）；节点 task 自带轮数预算（`maxTurns`）与「约 60% 先写初版、80% 更新、结束前必写」的收口提醒，被截断的节点以 `RESULT.md` 的结论与 next hypothesis 为准。节点结束前必须把结论写入同目录 `RESULT.md`（结果、已提交候选与平台返回、产物路径、≤3 条下一步假设），缺此文件会导致节点验收失败，哪怕 notes 有进展；dispatch 会自动读回，并在重试/续跑时以 `[resume result]` 前置。`plan(action=update, reset=[id])` 续跑前必须满足：notes/RESULT.md 给出明确 next hypothesis、该节点已投入 ≥300s、且同题最多续跑 1 次；reset 重派会自动把已有 notes 与 `rejected.jsonl` 路径附在任务前，不得重复提交已被证伪的候选。
+- **主代理 shell 硬上限**：所有 bash 调用（主代理与子代理相同）默认 60s 超时、90s 硬上限，即使传入更大的 `timeout` 也会被 shell wrapper 截断；单条命令不得串行批处理多题的 start/下载/close，长任务一律后台启动再短命令轮询。
 
 ## 子代理（plan/subagent 节点）纪律
 

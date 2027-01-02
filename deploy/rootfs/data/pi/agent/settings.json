@@ -1,4 +1,5 @@
 {
   "sessionDir": "/data/sessions",
-  "defaultThinkingLevel": "high"
+  "defaultThinkingLevel": "high",
+  "shellPath": "/usr/local/bin/zerg-bash"
 }
