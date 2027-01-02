@@ -23,6 +23,7 @@ HTTP API on 127.0.0.1:$ZERG_CONTROLLER_PORT (default 18777):
 import http.server
 import json
 import os
+import sys
 import threading
 import time
 import urllib.parse
@@ -46,6 +47,15 @@ MAX_RESCANS = max(0, int(os.environ.get("ZERG_CONTROLLER_MAX_RESCANS", "3") or 3
 WIND_DOWN_SECS = max(0, int(os.environ.get("ZERG_CONTROLLER_WIND_DOWN_SECS", "2700") or 0))
 DEADLINE_FILE = os.environ.get("ZERG_CONTROLLER_DEADLINE_FILE", os.path.join(STATE_DIR, "deadline"))
 ENV_DEADLINE = int(os.environ.get("ZERG_RUN_DEADLINE_AT", "0") or 0)
+# Per-task stop-loss ledger: a missing fruit is not proof of a remaining fruit.
+MAX_TASK_ATTEMPTS = min(3, max(1, int(os.environ.get(
+    "ZERG_CONTROLLER_MAX_TASK_ATTEMPTS", "2") or 2)))
+BACKOFF_BASE = max(0, int(os.environ.get("ZERG_CONTROLLER_BACKOFF_BASE", "300") or 300))
+BACKOFF_CAP = max(BACKOFF_BASE, int(os.environ.get("ZERG_CONTROLLER_BACKOFF_CAP", "1800") or 1800))
+HYPOTHESIS_BACKOFF = max(0, int(os.environ.get("ZERG_CONTROLLER_HYPOTHESIS_BACKOFF", "60") or 60))
+TASK_TIME_CAP = max(60, int(os.environ.get("ZERG_CONTROLLER_TASK_TIME_CAP", "2100") or 2100))
+RETRYABLE_REASONS = frozenset({"transport", "crash", "startup"})
+TERMINAL_REASONS = frozenset({"exhausted", "no_progress", "budget"})
 
 
 def now_ms():
@@ -201,6 +211,8 @@ class Arbiter:
         self.reserved = {}  # lease -> {"session": sid, "count": int, "t": ms}
         self.rescans = 0
         self.record_seq = 0
+        self.leases_seq = 0
+        self.ledger = {}
         self._load_state()
         self._load_queue()
         self.sweeper = threading.Thread(target=self._sweep_loop, daemon=True)
@@ -241,6 +253,11 @@ class Arbiter:
         self.reserved = dict(data.get("reserved") or {})
         self.rescans = int(data.get("rescans") or 0)
         self.record_seq = int(data.get("record_seq") or 0)
+        self.ledger = dict(data.get("ledger") or {})
+        self.leases_seq = max(
+            int(data.get("leases_seq") or 0),
+            max((int(k) for k in self.leases if str(k).isdigit()), default=0),
+        )
 
     def _load_queue(self):
         try:
@@ -294,12 +311,80 @@ class Arbiter:
                             if x.get("task") == tid), default=0)
                 self.state.setdefault(tid, "done" if done >= flags else "skipped")
 
+    def _ledger_for(self, tid):
+        led = self.ledger.get(tid)
+        if led is None:
+            led = {"attempts": 0, "pruned": 0, "last_t": 0, "start_t": 0,
+                   "cum_secs": 0.0, "last_reason": "", "exhausted": False,
+                   "exhausted_reason": "", "hypotheses": []}
+            self.ledger[tid] = led
+        return led
+
+    @staticmethod
+    def _backoff_secs(attempts):
+        if BACKOFF_BASE <= 0:
+            return 0
+        return min(BACKOFF_CAP, BACKOFF_BASE * (2 ** max(0, int(attempts) - 1)))
+
+    def _evaluate_exhaustion_locked(self, tid, led, reason):
+        reason = str(reason or "")
+        if reason in TERMINAL_REASONS:
+            return True, reason
+        if int(led.get("attempts") or 0) >= MAX_TASK_ATTEMPTS:
+            return True, "attempts"
+        if float(led.get("cum_secs") or 0) >= TASK_TIME_CAP:
+            return True, "time_cap"
+        return False, ""
+
+    def _backtrack_allowed(self, tid, now):
+        """Four gates for automatic reopen: exhausted / attempts / time / backoff + reason."""
+        led = self.ledger.get(tid) or {}
+        if led.get("exhausted"):
+            return False, "exhausted"
+        if self.wind_down():
+            return False, "wind_down"
+        attempts = int(led.get("attempts") or 0)
+        if attempts >= MAX_TASK_ATTEMPTS:
+            led["exhausted"] = True
+            led["exhausted_reason"] = "attempts"
+            return False, "exhausted"
+        if float(led.get("cum_secs") or 0) >= TASK_TIME_CAP:
+            led["exhausted"] = True
+            led["exhausted_reason"] = "time_cap"
+            return False, "exhausted"
+        last_reason = str(led.get("last_reason") or "")
+        if last_reason in TERMINAL_REASONS:
+            led["exhausted"] = True
+            led["exhausted_reason"] = last_reason
+            return False, "exhausted"
+        backoff = self._backoff_secs(attempts)
+        last_t = int(led.get("last_t") or 0)
+        if last_t and now - last_t < backoff * 1000:
+            return False, "backoff"
+        if last_reason in RETRYABLE_REASONS:
+            return True, "retryable"
+        return False, "needs_hypothesis"
+
+    def _has_reopenable_locked(self, now):
+        active = {r["task"] for r in self.leases.values()}
+        for missing, tid, _ in self.tree.unfruited_candidates():
+            if missing <= 0 or tid in active or tid not in self.task_by_id:
+                continue
+            led = self.ledger.get(tid) or {}
+            if led.get("exhausted"):
+                continue
+            if (int(led.get("attempts") or 0) < MAX_TASK_ATTEMPTS and
+                    float(led.get("cum_secs") or 0) < TASK_TIME_CAP):
+                return True
+        return False
+
     def _persist_locked(self):
         payload = {
             "rev": self.tree.rev, "tree": self.tree.snapshot(),
             "state": self.state, "leases": self.leases,
             "reserved": self.reserved, "rescans": self.rescans,
-            "record_seq": self.record_seq,
+            "record_seq": self.record_seq, "leases_seq": self.leases_seq,
+            "ledger": self.ledger,
         }
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -322,50 +407,86 @@ class Arbiter:
     def _sweep_loop(self):
         while True:
             time.sleep(0.5)
-            with self.lock:
-                now = now_ms()
-                ttl = self.effective_ttl()
-                expired = [lid for lid, rec in list(self.leases.items())
-                           if now - rec["t"] >= ttl * 1000]
-                for lid in expired:
-                    self._expire_locked(lid, "ttl")
+            try:
+                with self.lock:
+                    now = now_ms()
+                    ttl = self.effective_ttl()
+                    expired = [lid for lid, rec in list(self.leases.items())
+                               if now - rec["t"] >= ttl * 1000]
+                    for lid in expired:
+                        self._expire_locked(lid, "ttl")
+            except Exception as err:  # keep the sweeper alive on transient IO errors
+                print("[zerg-controller] sweep error: %s" % err, file=sys.stderr,
+                      flush=True)
 
     def _expire_locked(self, lease, reason):
         rec = self.leases.pop(lease, None)
         if not rec:
             return
         self.reserved.pop(lease, None)
+        now = now_ms()
+        reason = str(reason)[:64]
         tid = rec["task"]
+        led = self._ledger_for(tid)
+        led["cum_secs"] = round(float(led.get("cum_secs") or 0) +
+                                max(0.0, (now - int(rec.get("t") or now)) / 1000.0), 1)
+        led["pruned"] = int(led.get("pruned") or 0) + 1
+        led["last_t"] = now
+        led["last_reason"] = reason
+        exhausted, ex_reason = self._evaluate_exhaustion_locked(tid, led, reason)
+        led["exhausted"] = exhausted
+        if exhausted:
+            led["exhausted_reason"] = ex_reason
         if self.state.get(tid) == "leased":
             self.state[tid] = "skipped" if reason == "ttl" else "pruned"
         gid = self.tree.lease_to_goal.pop(lease, None)
+        prune_reason = "exhausted" if exhausted else reason
         if gid:
-            self.tree.prune(gid, reason)
+            self.tree.prune(gid, prune_reason)
             self.emit_locked({
                 "type": "tree_prune", "session": rec["session"], "goal": gid,
-                "task": tid, "reason": reason, "rev": self.tree.rev,
+                "task": tid, "reason": prune_reason, "rev": self.tree.rev,
             })
         self.emit_locked({
             "type": "lease_expire", "session": rec["session"],
             "task": tid, "lease": lease, "reason": reason,
+            "attempts": int(led.get("attempts") or 0),
+            "cum_secs": led["cum_secs"], "exhausted": exhausted,
         })
+        if exhausted:
+            self.emit_locked({
+                "type": "task_exhausted", "session": rec["session"], "task": tid,
+                "goal": gid, "reason": ex_reason, "prune_reason": reason,
+                "attempts": int(led.get("attempts") or 0),
+                "cum_secs": led["cum_secs"], "rev": self.tree.rev,
+            })
 
-    def _lease_locked(self, sid, tid, reason="claim"):
+    def _lease_locked(self, sid, tid, reason="claim", frontier_label=None):
         task = self.task_by_id[tid]
-        self.leases_seq = getattr(self, "leases_seq", 0) + 1
+        self.leases_seq += 1
         lid = self.leases_seq
+        now = now_ms()
         self.state[tid] = "leased"
-        self.leases[lid] = {"task": tid, "session": sid, "t": now_ms()}
+        self.leases[lid] = {"task": tid, "session": sid, "t": now}
+        led = self._ledger_for(tid)
+        led["attempts"] = int(led.get("attempts") or 0) + 1
+        led["start_t"] = now
+        if frontier_label:
+            label = str(frontier_label)[:180]
+            hyps = list(led.get("hypotheses") or [])
+            hyps.append(label)
+            led["hypotheses"] = hyps[-16:]
+            led["last_hypothesis"] = label
         remaining_sessions = max(1, EXPECTED_SESSIONS - len(self.reserved))
         budget = (CAP - self.used_slots_locked()) // remaining_sessions
         budget = max(0, min(MAX_PER_SESSION, budget))
-        self.reserved[lid] = {"session": sid, "count": budget, "t": now_ms()}
+        self.reserved[lid] = {"session": sid, "count": budget, "t": now}
         gid = self.tree.grow_goal(sid, tid, task["flags"], task["online"], lid, reason)
-        fid = self.tree.grow_frontier(gid, "%s:%s" % (tid, reason))
+        fid = self.tree.grow_frontier(gid, frontier_label or ("%s:%s" % (tid, reason)))
         self.emit_locked({
             "type": "lease_claim", "session": sid, "task": tid, "lease": lid,
             "online": task["online"], "total_flags": task["flags"],
-            "goal": gid, "rev": self.tree.rev,
+            "attempts": led["attempts"], "goal": gid, "rev": self.tree.rev,
         })
         self.emit_locked({
             "type": "tree_grow", "session": sid, "goal": gid, "frontier": fid,
@@ -375,6 +496,7 @@ class Arbiter:
             "ok": True, "session": sid, "task": tid, "title": task["title"], "lease": lid,
             "goal": gid, "online": task["online"], "total_flags": task["flags"],
             "notes_dir": task["notes_dir"], "slot_budget": budget,
+            "attempts": led["attempts"],
         }
 
     def claim(self, sid):
@@ -413,22 +535,101 @@ class Arbiter:
             if (RESCAN and self.rescans < MAX_RESCANS and
                     not any(v == "pending" for v in self.state.values())):
                 active_tasks = {r["task"] for r in self.leases.values()}
+                now = now_ms()
+                blocked = {}
                 for missing, tid, old_gid in self.tree.unfruited_candidates():
                     if tid in active_tasks or tid not in self.task_by_id:
                         continue
                     task = self.task_by_id[tid]
                     if task["online"] and (online >= MAX_ONLINE or down):
                         continue
+                    ok, why = self._backtrack_allowed(tid, now)
+                    if not ok:
+                        blocked[why] = blocked.get(why, 0) + 1
+                        continue
                     self.rescans += 1
                     self.emit_locked({
                         "type": "unfruited_scan", "session": sid, "task": tid,
                         "from_goal": old_gid, "missing_flags": missing,
-                        "rev": self.tree.rev,
+                        "mode": "auto", "why": why, "rev": self.tree.rev,
                     })
                     return self._lease_locked(sid, tid, reason="unfruited")
+                return {"done": False, "wait": True, "reason": "backtrack_blocked",
+                        "blocked": blocked,
+                        "reopenable": self._has_reopenable_locked(now)}
             pending = sum(1 for v in self.state.values() if v == "pending")
-            done = pending == 0 and (not RESCAN or self.rescans >= MAX_RESCANS)
-            return {"done": done, "wait": not done}
+            done = pending == 0 and not self._has_reopenable_locked(now_ms())
+            return {"done": done, "wait": not done,
+                    "reason": "all_settled" if done else "backtrack_blocked"}
+
+    def scan(self, sid, tid=None, hypothesis=None):
+        """Reopen an unfruited branch only when a distinct hypothesis is supplied."""
+        self._load_queue()
+        with self.lock:
+            tid = str(tid or "").strip()
+            hyp = str(hypothesis or "").strip()[:180]
+            if not tid or not hyp:
+                return self.claim(sid)
+            busy = [(lid, rec) for lid, rec in self.leases.items()
+                    if rec["session"] == sid]
+            if busy:
+                lid, rec = busy[0]
+                task = self.task_by_id.get(rec["task"], {})
+                return {"done": False, "wait": True, "reason": "session_busy",
+                        "lease": lid, "task": rec["task"],
+                        "total_flags": task.get("flags", 1),
+                        "notes_dir": task.get("notes_dir", ""),
+                        "goal": self.tree.lease_to_goal.get(lid)}
+            if tid not in self.task_by_id:
+                return {"ok": False, "reason": "unknown_task", "task": tid}
+            active = {r["task"] for r in self.leases.values()}
+            if tid in active:
+                return {"ok": False, "reason": "task_leased", "task": tid}
+            if self.state.get(tid) == "done":
+                return {"ok": False, "reason": "done", "task": tid}
+            missing = max((max(1, int(g.get("total_flags") or 1)) - int(g.get("fruits") or 0)
+                           for g in self.tree.goals.values() if g.get("task") == tid),
+                          default=0)
+            if missing <= 0:
+                return {"ok": False, "reason": "no_missing_flags", "task": tid}
+            led = self._ledger_for(tid)
+            if led.get("exhausted"):
+                return {"ok": False, "reason": "exhausted", "task": tid,
+                        "exhausted_reason": led.get("exhausted_reason")}
+            attempts = int(led.get("attempts") or 0)
+            if attempts >= MAX_TASK_ATTEMPTS:
+                led["exhausted"] = True
+                led["exhausted_reason"] = "attempts"
+                return {"ok": False, "reason": "exhausted", "task": tid,
+                        "exhausted_reason": "attempts"}
+            if float(led.get("cum_secs") or 0) >= TASK_TIME_CAP:
+                led["exhausted"] = True
+                led["exhausted_reason"] = "time_cap"
+                return {"ok": False, "reason": "exhausted", "task": tid,
+                        "exhausted_reason": "time_cap"}
+            seen = {str(x).lower() for x in (led.get("hypotheses") or [])}
+            if hyp.lower() in seen:
+                return {"ok": False, "reason": "duplicate_hypothesis", "task": tid,
+                        "hypotheses": led.get("hypotheses") or []}
+            backoff = min(self._backoff_secs(attempts), HYPOTHESIS_BACKOFF)
+            last_t = int(led.get("last_t") or 0)
+            if last_t and now_ms() - last_t < backoff * 1000:
+                return {"ok": False, "reason": "backoff", "task": tid,
+                        "backoff_secs": backoff}
+            if self.used_slots_locked() >= CAP:
+                return {"done": False, "wait": True, "reason": "slots_full"}
+            down = self.wind_down()
+            task = self.task_by_id[tid]
+            if task["online"] and (self.online_used_locked() >= MAX_ONLINE or down):
+                return {"done": False, "wait": True,
+                        "reason": "wind_down" if down else "online_full"}
+            self.rescans += 1
+            self.emit_locked({
+                "type": "unfruited_scan", "session": sid, "task": tid,
+                "hypothesis": hyp, "mode": "new_hypothesis",
+                "missing_flags": missing, "rev": self.tree.rev,
+            })
+            return self._lease_locked(sid, tid, reason="hypothesis", frontier_label=hyp)
 
     def complete(self, sid, tid, lease, flag_ref=""):
         with self.lock:
@@ -481,12 +682,40 @@ class Arbiter:
                 "goals": len(self.tree.goals), "fruits": len(self.tree.fruits),
                 "pruned": sum(1 for g in self.tree.goals.values()
                               if g["status"] == "pruned"),
-                "unfruited": self.tree.unfruited_detail(),
+                "unfruited": self._unfruited_status_locked(),
+                "stop_loss": {
+                    "max_task_attempts": MAX_TASK_ATTEMPTS,
+                    "backoff_base": BACKOFF_BASE,
+                    "backoff_cap": BACKOFF_CAP,
+                    "hypothesis_backoff": HYPOTHESIS_BACKOFF,
+                    "task_time_cap": TASK_TIME_CAP,
+                    "retryable_reasons": sorted(RETRYABLE_REASONS),
+                    "terminal_reasons": sorted(TERMINAL_REASONS),
+                },
                 "wind_down": self.wind_down(),
                 "remaining_secs": self.remaining_secs(),
                 "effective_lease_ttl": self.effective_ttl(),
                 "deadline_at": self.deadline_at(),
             }
+
+    def _unfruited_status_locked(self):
+        rows = self.tree.unfruited_detail()
+        for row in rows:
+            led = self.ledger.get(row["task"]) or {}
+            attempts = int(led.get("attempts") or 0)
+            row.update({
+                "attempts": attempts,
+                "cum_secs": float(led.get("cum_secs") or 0),
+                "last_reason": led.get("last_reason") or "",
+                "exhausted": bool(led.get("exhausted")),
+                "exhausted_reason": led.get("exhausted_reason") or "",
+                "backoff_secs": (0 if led.get("exhausted") else
+                                 (self._backoff_secs(attempts)
+                                  if (led.get("last_reason") or "") in RETRYABLE_REASONS
+                                  else min(self._backoff_secs(attempts), HYPOTHESIS_BACKOFF))),
+                "hypotheses": list(led.get("hypotheses") or []),
+            })
+        return rows
 
 
 def serve():
@@ -517,7 +746,8 @@ def serve():
             elif parsed.path == "/claim":
                 self._send(outer.claim(sid))
             elif parsed.path == "/scan":
-                self._send(outer.claim(sid))
+                self._send(outer.scan(sid, q.get("task", [""])[0],
+                                      q.get("hypothesis", [""])[0]))
             else:
                 self._send({"error": "unknown"}, 404)
 

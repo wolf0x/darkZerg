@@ -243,12 +243,16 @@ s6 longrun 服务（`/usr/local/bin/zerg-watchdog`，默认每 60s 巡检）。�
 | `ZERG_WATCHDOG_COOLDOWN` | `300` | 两次自动重启的最小间隔（秒） |
 | `ZERG_WATCHDOG_ONCE` | `0` | `1` 只巡检一次后退出（手工验证） |
 | `ZERG_WATCHDOG_LOG` | `$RPI_WORKSPACE/zerg-watchdog.log` | 看门狗日志 |
-| `ZERG_CONTROLLER_ENABLE` | `1` | `0` 禁用唯一仲裁器（s6 服务空转、不监听 `18777`），并把有效 `ZERG_SESSIONS` 收敛为 `1`，退回独立单会话模式；用于无题源队列的自主运行 |
+| `ZERG_CONTROLLER_ENABLE` | `1` | `0` 禁用唯一仲裁器（s6 服务空转、不监听 `18777`），并把有效 `ZERG_SESSIONS` 收敛为 `1`，退回独立单会话模式 |
 | `ZERG_SESSIONS` | `3` | 独立 rpi 主 session 数（`s1`/`s2`/`s3`），共享唯一仲裁器 |
 | `ZERG_CONTROLLER_SLOTS` | `8` | 全局在飞节点槽位上限 |
 | `ZERG_CONTROLLER_MAX_ONLINE` | `3` | 同时在线目标容器上限 |
 | `ZERG_CONTROLLER_LEASE_TTL` | `1800` | 题级租约 TTL（秒），超时自动剪枝并释放槽位 |
 | `ZERG_CONTROLLER_WIND_DOWN_SECS` | `2700` | 收尾窗口（秒）；需配合 `ZERG_RUN_DEADLINE_AT` 或 `.zerg/deadline`，`0` 关闭 |
+| `ZERG_CONTROLLER_MAX_TASK_ATTEMPTS` | `2` | 单枝最大派发次数（最高 `3`）；触顶即 `exhausted`，不再重开 |
+| `ZERG_CONTROLLER_BACKOFF_BASE` | `300` | 自动重开退避基数（秒），按 `2^(attempts-1)` 指数增长，受 `ZERG_CONTROLLER_BACKOFF_CAP`（`1800`）封顶 |
+| `ZERG_CONTROLLER_HYPOTHESIS_BACKOFF` | `60` | `zerg-ctl scan <session> <task> '<新假设>'` 的最小冷却（秒），要求假设与历史不同 |
+| `ZERG_CONTROLLER_TASK_TIME_CAP` | `2100` | 单枝累计在飞时长上限（秒），触顶即 `exhausted` |
 | `ZERG_RUN_DEADLINE_AT` | 空 | 平台绝对截止（epoch 秒），用于 wind-down；不设则 `wind_down` 恒为 `false` |
 
 扩展加载：`rpi` 启动时自动扫描 `$RPI_CODING_AGENT_DIR/extensions/*.so`，镜像内即 `/data/pi/agent/extensions/{librpi_orchestrator,librpi_goal}.so`。

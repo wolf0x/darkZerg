@@ -5,7 +5,7 @@ Usage:
   zerg-ctl status
   zerg-ctl tree
   zerg-ctl claim <session>
-  zerg-ctl scan <session>
+  zerg-ctl scan <session> [task hypothesis]
   zerg-ctl complete <session> <task> <lease> [flag_ref]
   zerg-ctl release <session> <task> <lease> [reason]
 
@@ -49,7 +49,8 @@ def main(argv):
         print("usage: zerg-ctl status|tree|claim|scan|complete|release ...", file=sys.stderr)
         return 2
     cmd = argv[1]
-    q = lambda path, sid: path + "?" + urllib.parse.urlencode({"session": sid})
+    q = lambda path, sid, **kw: path + "?" + urllib.parse.urlencode(
+        dict({"session": sid}, **kw))
     if cmd == "status":
         out, rc = request("/status")
     elif cmd == "tree":
@@ -58,7 +59,10 @@ def main(argv):
         # Default to the session id injected by zerg-session-run so each
         # rpi process can call `zerg-ctl claim` without naming itself.
         sid = argv[2] if len(argv) >= 3 else os.environ.get("ZERG_SESSION_ID", "")
-        out, rc = request(q("/" + cmd, sid))
+        if cmd == "scan" and len(argv) >= 5:
+            out, rc = request(q("/scan", sid, task=argv[3], hypothesis=argv[4]))
+        else:
+            out, rc = request(q("/" + cmd, sid))
     elif cmd == "complete" and len(argv) >= 5:
         out, rc = request("/complete", {
             "session": argv[2], "task": argv[3], "lease": int(argv[4]),
