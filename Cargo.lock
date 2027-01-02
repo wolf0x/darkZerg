@@ -112,6 +112,7 @@ dependencies = [
  "rpi-abi-test-support",
  "rpi-plugin-sdk",
  "rustix",
+ "serde",
  "serde_json",
 ]
 

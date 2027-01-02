@@ -26,6 +26,7 @@ mod roles;
 mod runtime;
 mod spawn;
 mod stall;
+mod state;
 mod subagent;
 mod tool_schema;
 mod trace;
@@ -50,6 +51,8 @@ pub(crate) struct GraphState {
     stall: stall::StallState,
     /// In-flight job-backed wave (`dispatch(waitSecs=...)` polled across calls).
     wave: Option<dispatch::WaveJob>,
+    /// Controller-owned compact state tree (empty until a run adopts it).
+    world: Option<state::WorldTree>,
 }
 
 /// The session id the host attached to this tool call, if any.
@@ -82,6 +85,7 @@ pub(crate) fn lock_graph<'a>(
         }
         guard.session = session;
         guard.graph = graph::Graph::default();
+        guard.world = None;
         guard.advance_generation();
     }
     guard
@@ -152,6 +156,14 @@ impl GraphState {
 
     pub(crate) fn take_wave(&mut self) -> Option<dispatch::WaveJob> {
         self.wave.take()
+    }
+
+    pub(crate) fn world(&self) -> Option<&state::WorldTree> {
+        self.world.as_ref()
+    }
+
+    pub(crate) fn world_mut(&mut self) -> &mut Option<state::WorldTree> {
+        &mut self.world
     }
 }
 
@@ -1012,5 +1024,25 @@ mod tests {
         }
         let guard = lock_graph(registration(), &params_for(None));
         assert!(guard.graph().get("fallback").is_some());
+    }
+
+    #[test]
+    fn world_tree_is_isolated_per_session() {
+        let _serial = graph_test_guard();
+        let a = params_for(Some("tree-session-a"));
+        {
+            let mut guard = lock_graph(registration(), &a);
+            *guard.world_mut() = Some(state::WorldTree::new_with_sessions(3));
+            guard
+                .world_mut()
+                .as_mut()
+                .unwrap()
+                .grow_goal(0, "s1", "g1", "c01", 2, "l1")
+                .unwrap();
+        }
+        assert_eq!(lock_graph(registration(), &a).world().unwrap().rev, 1);
+        let b = params_for(Some("tree-session-b"));
+        assert!(lock_graph(registration(), &b).world().is_none());
+        assert!(lock_graph(registration(), &a).world().is_none());
     }
 }
