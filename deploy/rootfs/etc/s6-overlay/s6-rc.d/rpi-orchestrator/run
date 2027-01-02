@@ -56,7 +56,14 @@ if [[ -n "${profile}" ]]; then
     fi
 fi
 
-args=("--session-dir" "${RPI_CODING_AGENT_SESSION_DIR}")
+# rpi defaults are --timeout 600 and --stream-idle-timeout 300: a stalled
+# gateway response can pin the main loop for 5-10 minutes. Bound both so a
+# hung request fails fast and P0 circuit-breaking can engage.
+: "${RPI_LLM_TIMEOUT:=180}"
+: "${RPI_STREAM_IDLE_TIMEOUT:=60}"
+args=("--session-dir" "${RPI_CODING_AGENT_SESSION_DIR}"
+      "--timeout" "${RPI_LLM_TIMEOUT}"
+      "--stream-idle-timeout" "${RPI_STREAM_IDLE_TIMEOUT}")
 resumed=0
 if find "${RPI_CODING_AGENT_SESSION_DIR}" -type f -name '*.jsonl' \
         ! -name '*.progress.jsonl' -print -quit 2>/dev/null | grep -q .; then
